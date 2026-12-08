@@ -281,6 +281,11 @@ class PreferencesDialog(QDialog):
         self.spin_fps.setSuffix(" fps")
         form_gen.addRow("Default FPS:", self.spin_fps)
 
+        self.combo_playback_timing = QComboBox()
+        self.combo_playback_timing.addItem("Realtime (Drop Frames to Keep Sync)", False)
+        self.combo_playback_timing.addItem("Play Every Frame (No Skips)", True)
+        form_gen.addRow("Playback Timing:", self.combo_playback_timing)
+
         gen_layout.addLayout(form_gen)
 
         grp_startup = QGroupBox("Startup & Playback Behavior")
@@ -388,6 +393,32 @@ class PreferencesDialog(QDialog):
         assoc_btn_row.addStretch()
         assoc_layout.addLayout(assoc_btn_row)
         gen_layout.addWidget(grp_assoc)
+
+        # Software Updates Group
+        grp_updates = QGroupBox("Software Updates")
+        upd_form = QFormLayout(grp_updates)
+        upd_form.setSpacing(8)
+
+        self.chk_auto_check_updates = QCheckBox("Automatically check for updates on startup")
+        upd_form.addRow("", self.chk_auto_check_updates)
+
+        self.chk_auto_install_updates = QCheckBox("Automatically download and stage/install updates")
+        upd_form.addRow("", self.chk_auto_install_updates)
+
+        self.combo_update_channel = QComboBox()
+        self.combo_update_channel.addItem("GitHub Releases (Official)", "github")
+        self.combo_update_channel.addItem("Studio Internal Repository (Custom URL)", "studio")
+        self.combo_update_channel.currentIndexChanged.connect(
+            lambda: self.txt_update_custom_url.setVisible(self.combo_update_channel.currentData() == "studio")
+        )
+        upd_form.addRow("Update Channel:", self.combo_update_channel)
+
+        self.txt_update_custom_url = QLineEdit()
+        self.txt_update_custom_url.setPlaceholderText("https://pipeline.studio.internal/openreview/version.json")
+        self.txt_update_custom_url.hide()
+        upd_form.addRow("Custom Manifest URL:", self.txt_update_custom_url)
+
+        gen_layout.addWidget(grp_updates)
 
         gen_layout.addStretch()
 
@@ -518,13 +549,21 @@ class PreferencesDialog(QDialog):
         ram_form.addRow("Cache Toggle Target:", self.combo_cache_toggle)
 
         self.chk_auto_ram_budget = QCheckBox(
-            f"Adapt to Available System RAM (~{auto_budget_gb:.1f} GB / {total_ram_mb / 1024.0:.1f} GB Total)"
+            f"Adapt to Installed System RAM (~{auto_budget_gb:.1f} GB / {total_ram_mb / 1024.0:.1f} GB Total)"
         )
         self.chk_auto_ram_budget.setToolTip(
-            "Automatically allocate up to 80% of available system RAM (preserving at least 2 GB for the OS)"
+            "Automatically allocate 70-80% of installed system RAM (clamped safely for OS headroom)"
         )
         self.chk_auto_ram_budget.toggled.connect(self._on_auto_ram_budget_toggled)
         ram_form.addRow("RAM Budget Mode:", self.chk_auto_ram_budget)
+
+        self.spin_auto_ram_pct = QSpinBox()
+        self.spin_auto_ram_pct.setRange(50, 85)
+        self.spin_auto_ram_pct.setSingleStep(5)
+        self.spin_auto_ram_pct.setSuffix("%")
+        self.spin_auto_ram_pct.setToolTip("Target percentage of installed system RAM to use when Auto RAM is enabled (recommended: 70-80%)")
+        self.spin_auto_ram_pct.valueChanged.connect(self._on_auto_ram_pct_changed)
+        ram_form.addRow("Auto RAM Target %:", self.spin_auto_ram_pct)
 
         self.spin_lookahead_gb = QDoubleSpinBox()
         self.spin_lookahead_gb.setRange(0.25, total_ram_gb)
@@ -1221,6 +1260,9 @@ class PreferencesDialog(QDialog):
 
     def _load_from_prefs(self, p: UserPreferences) -> None:
         self.spin_fps.setValue(p.default_fps)
+        idx_timing = self.combo_playback_timing.findData(bool(getattr(p, "play_all_frames", False)))
+        if idx_timing >= 0:
+            self.combo_playback_timing.setCurrentIndex(idx_timing)
         self.chk_play_on_startup.setChecked(p.play_on_startup)
         self.chk_fullscreen.setChecked(p.start_fullscreen)
         self.chk_canvas_scrub.setChecked(p.canvas_scrub_enabled)
@@ -1237,6 +1279,15 @@ class PreferencesDialog(QDialog):
         self.spin_prefetch_buffer.setValue(getattr(p, "prefetch_buffer_size", 48))
         self.spin_prefetch_threads.setValue(getattr(p, "prefetch_worker_threads", 4))
         self.chk_laptop_mode.setChecked(getattr(p, "fast_playback_laptop_mode", False))
+
+        # Software Updates
+        self.chk_auto_check_updates.setChecked(getattr(p, "auto_check_updates", True))
+        self.chk_auto_install_updates.setChecked(getattr(p, "auto_install_updates", False))
+        idx_uchan = self.combo_update_channel.findData(getattr(p, "update_channel", "github"))
+        if idx_uchan >= 0:
+            self.combo_update_channel.setCurrentIndex(idx_uchan)
+        self.txt_update_custom_url.setText(getattr(p, "update_custom_url", ""))
+        self.txt_update_custom_url.setVisible(self.combo_update_channel.currentData() == "studio")
 
         # Export Defaults
         idx_fmt = self.combo_default_export_fmt.findData(getattr(p, "default_export_image_format", "jpg"))
@@ -1303,6 +1354,7 @@ class PreferencesDialog(QDialog):
 
         auto_ram = getattr(p, "auto_ram_budget", True)
         self.chk_auto_ram_budget.setChecked(auto_ram)
+        self.spin_auto_ram_pct.setValue(getattr(p, "auto_ram_pct", 75))
         self._on_auto_ram_budget_toggled(auto_ram)
         self.spin_lookahead_gb.setValue(p.lookahead_cache_gb)
         self.spin_region_gb.setValue(p.region_cache_gb)
@@ -1358,6 +1410,16 @@ class PreferencesDialog(QDialog):
     def _on_auto_ram_budget_toggled(self, checked: bool) -> None:
         self.spin_lookahead_gb.setEnabled(not checked)
         self.spin_region_gb.setEnabled(not checked)
+        if hasattr(self, "spin_auto_ram_pct"):
+            self.spin_auto_ram_pct.setEnabled(checked)
+
+    def _on_auto_ram_pct_changed(self, pct: int) -> None:
+        from openreview.core.cache import get_system_ram_stats_mb, compute_dynamic_ram_budget_mb
+        total_ram_mb, _ = get_system_ram_stats_mb()
+        auto_gb = compute_dynamic_ram_budget_mb(0, reserve_ratio=pct / 100.0) / 1024.0
+        self.chk_auto_ram_budget.setText(
+            f"Adapt to Installed System RAM ({pct}% ≈ {auto_gb:.1f} GB / {total_ram_mb / 1024.0:.1f} GB Total)"
+        )
 
     def _on_hud_opacity_slider_changed(self, val: int) -> None:
         self.lbl_hud_opacity_val.setText(f"{val}%")
@@ -1413,6 +1475,7 @@ class PreferencesDialog(QDialog):
         # Clone existing preferences so unexposed settings are never erased
         p = UserPreferences(**asdict(self._current_prefs))
         p.default_fps = self.spin_fps.value()
+        p.play_all_frames = bool(self.combo_playback_timing.currentData())
         p.play_on_startup = self.chk_play_on_startup.isChecked()
         p.start_fullscreen = self.chk_fullscreen.isChecked()
         p.canvas_scrub_enabled = self.chk_canvas_scrub.isChecked()
@@ -1421,6 +1484,7 @@ class PreferencesDialog(QDialog):
         p.default_cache_mode = self.combo_cache_mode.currentData()
         p.cache_toggle_mode = self.combo_cache_toggle.currentData()
         p.auto_ram_budget = self.chk_auto_ram_budget.isChecked()
+        p.auto_ram_pct = self.spin_auto_ram_pct.value()
         p.lookahead_cache_gb = self.spin_lookahead_gb.value()
         p.region_cache_gb = self.spin_region_gb.value()
         p.lookahead_behind_pct = float(self.spin_behind_pct.value())
@@ -1440,6 +1504,10 @@ class PreferencesDialog(QDialog):
         p.prefetch_buffer_size = self.spin_prefetch_buffer.value()
         p.prefetch_worker_threads = self.spin_prefetch_threads.value()
         p.fast_playback_laptop_mode = self.chk_laptop_mode.isChecked()
+        p.auto_check_updates = self.chk_auto_check_updates.isChecked()
+        p.auto_install_updates = self.chk_auto_install_updates.isChecked()
+        p.update_channel = self.combo_update_channel.currentData() or "github"
+        p.update_custom_url = self.txt_update_custom_url.text().strip()
         p.playback_engine = self.combo_playback_engine.currentData() or "opengl_core"
         p.selected_gpu_device = self.combo_gpu_device.currentData() or "auto"
         p.enable_pyav_engine = self.chk_pyav_video.isChecked()

@@ -67,14 +67,13 @@ def get_system_ram_stats_mb() -> Tuple[float, float]:
 
 def compute_dynamic_ram_budget_mb(
     used_cache_bytes: int = 0,
-    reserve_ratio: float = 0.80,
+    reserve_ratio: float = 0.75,
     min_os_headroom_mb: float = 2048.0,
 ) -> float:
     """
-    Compute safe RAM budget in MB based on currently available system RAM plus
-    any memory already held by OpenReview's frame cache.
-    Allocates up to `reserve_ratio` (default 80%) of usable RAM while preserving
-    at least `min_os_headroom_mb` (scaled on low-RAM machines) for the OS and other apps.
+    Compute safe RAM budget in MB targeting `reserve_ratio` (default 75%, configurable 70-80%)
+    of total installed system RAM, clamped safely below OS headroom if other applications are
+    consuming memory.
     """
     total_mb, os_avail_mb = get_system_ram_stats_mb()
     used_cache_mb = max(0.0, float(used_cache_bytes) / (1024.0 * 1024.0))
@@ -82,7 +81,8 @@ def compute_dynamic_ram_budget_mb(
 
     effective_headroom = min(min_os_headroom_mb, total_mb * 0.20)
     max_after_headroom = max(256.0, usable_mb - effective_headroom)
-    target_mb = min(usable_mb * reserve_ratio, max_after_headroom)
+    installed_target_mb = total_mb * max(0.10, min(0.90, float(reserve_ratio)))
+    target_mb = min(installed_target_mb, max_after_headroom)
 
     if target_mb >= 1024.0:
         return float(round(target_mb, -2))
@@ -387,6 +387,7 @@ class RingBufferCache(QObject):
     mode_changed = Signal(str)  # Emitted when cache mode changes ('off', 'play_ahead', 'region', 'all')
     buffering_state_changed = Signal(bool)  # Emitted when waiting for buffer refill (isBuffering in Open RV)
     audio_cache_mode_changed = Signal(str)  # Emitted when audio cache mode changes
+    proxy_mode_changed = Signal(str, int)  # (source_id, proxy_scale: 1=full, 2=1/2, 4=1/4)
 
     def __init__(
         self,
@@ -397,6 +398,7 @@ class RingBufferCache(QObject):
         buffer_wait_seconds: float = 1.0,
         mode: CacheMode = CacheMode.OFF,
         auto_memory_budget: bool = False,
+        auto_ram_pct: int = 75,
         enable_disk_cache: bool = True,
         max_disk_mb: Optional[float] = None,
         disk_cache_dir: Optional[str] = None,
@@ -405,9 +407,10 @@ class RingBufferCache(QObject):
         super().__init__(parent)
         self._mode = mode
         self._auto_memory_budget = bool(auto_memory_budget or max_memory_mb is None)
+        self._auto_ram_pct = max(50, min(85, int(auto_ram_pct)))
         self._last_auto_refresh_ts: float = 0.0
         initial_mb = (
-            compute_dynamic_ram_budget_mb(0)
+            compute_dynamic_ram_budget_mb(0, reserve_ratio=self._auto_ram_pct / 100.0)
             if max_memory_mb is None
             else max(0.01, float(max_memory_mb))
         )
@@ -429,6 +432,7 @@ class RingBufferCache(QObject):
         self._active_source_id: Optional[str] = None
         self._pinned_keys: set[Any] = set()
         self._proxy_keys: set[Any] = set()  # (source_id, frame) or int frame -> proxy tag
+        self._source_proxy_scales: Dict[str, int] = {}  # source_id -> uniform scale (1=full, 2=1/2, 4=1/4)
         self._last_emit_ts: float = 0.0
         # Tier 1 Storage: Primary display RGBA textures for real-time playback
         # Storage: (source_id, frame) or int frame -> np.ndarray
@@ -459,6 +463,10 @@ class RingBufferCache(QObject):
             import openreview_engine
             ram_mb = int(self._max_memory_bytes / (1024 * 1024))
             self._rust_engine = openreview_engine.OpenReviewEngine(ram_limit_mb=max(1024, ram_mb))
+            if disk_cache_dir:
+                self._rust_engine.set_disk_cache_dir(os.path.join(disk_cache_dir, "rust_lz4"))
+            if max_disk_mb is not None and hasattr(self._rust_engine, "set_disk_limit_mb"):
+                self._rust_engine.set_disk_limit_mb(int(max(64.0, float(max_disk_mb))))
         except Exception:
             self._rust_engine = None
 
@@ -506,16 +514,38 @@ class RingBufferCache(QObject):
             return key in self._pinned_keys
 
     def _refresh_auto_budget_locked(self, force: bool = False) -> None:
-        """Recalculate memory budget from live available system RAM while lock is held."""
+        """Recalculate memory budget from installed system RAM while lock is held."""
         if not self._auto_memory_budget:
             return
         now = time.monotonic()
         if not force and (now - self._last_auto_refresh_ts) < 2.5:
             return
         self._last_auto_refresh_ts = now
-        new_mb = compute_dynamic_ram_budget_mb(self._used_bytes)
+        total_used = self._used_bytes
+        if self._is_rust_enabled():
+            try:
+                total_used += self._rust_engine.get_used_ram_bytes()
+            except Exception:
+                pass
+        new_mb = compute_dynamic_ram_budget_mb(total_used, reserve_ratio=self._auto_ram_pct / 100.0)
         self._max_memory_bytes = int(max(128.0, new_mb) * 1024 * 1024)
         self._max_layer_memory_bytes = int(self._max_memory_bytes * 0.5)
+        if self._rust_engine is not None:
+            try:
+                self._rust_engine.set_ram_limit_mb(int(max(128.0, new_mb)))
+            except Exception:
+                pass
+
+    def set_auto_ram_pct(self, pct: int) -> float:
+        """Set target percentage of installed system RAM (typically 70-80%) and refresh budget."""
+        with self._lock:
+            self._auto_ram_pct = max(50, min(85, int(pct)))
+            if self._auto_memory_budget:
+                self._refresh_auto_budget_locked(force=True)
+                self._evict_if_needed(self._current_playhead)
+            max_mb = self._max_memory_bytes / (1024.0 * 1024.0)
+        self._emit_status()
+        return max_mb
 
     def refresh_auto_budget(self) -> float:
         """Force an immediate refresh of the dynamic available RAM budget and return max_mb."""
@@ -574,12 +604,25 @@ class RingBufferCache(QObject):
     def set_max_disk_mb(self, mb: float) -> None:
         if self._disk_cache:
             self._disk_cache.set_max_disk_mb(mb)
-            self._emit_status()
+        if self._is_rust_enabled() and hasattr(self._rust_engine, "set_disk_limit_mb"):
+            try:
+                self._rust_engine.set_disk_limit_mb(int(max(64.0, float(mb))))
+            except Exception:
+                pass
+        self._emit_status()
 
     def get_disk_memory_stats(self) -> Tuple[float, float, float]:
+        used_mb = 0.0
+        max_mb = 0.0
         if self._disk_cache:
-            return self._disk_cache.get_stats()
-        return 0.0, 0.0, 0.0
+            used_mb, max_mb, _ = self._disk_cache.get_stats()
+        if self._is_rust_enabled() and hasattr(self._rust_engine, "get_used_disk_bytes"):
+            try:
+                used_mb += self._rust_engine.get_used_disk_bytes() / (1024.0 * 1024.0)
+            except Exception:
+                pass
+        pct = (used_mb / max_mb) * 100.0 if max_mb > 0 else 0.0
+        return used_mb, max_mb, pct
 
     def set_max_memory_mb(self, mb: float, auto: bool = False) -> None:
         """Update maximum memory budget in megabytes."""
@@ -755,18 +798,99 @@ class RingBufferCache(QObject):
         self.clear()
 
     # --------------------------------------------------------------------------
-    # Source-Level Cache Access
+    # Source-Level Uniform Proxy Mode & Cache Access
     # --------------------------------------------------------------------------
+    def set_source_proxy_scale(self, source_id: str, scale: int) -> None:
+        """
+        Switch an entire source uniformly between full-res (scale <= 1) and proxy mode (scale >= 2).
+        Purges mismatched-scale frames so the source never mixes full-res and proxy frames.
+        """
+        if not source_id:
+            return
+        scale = int(scale)
+        changed = False
+        with self._lock:
+            prev = self._source_proxy_scales.get(source_id, 1)
+            if scale <= 1:
+                if source_id in self._source_proxy_scales:
+                    self._source_proxy_scales.pop(source_id, None)
+                    changed = True
+                # Purge any proxy-tagged Python RAM frames for this source
+                keys_to_remove = [
+                    k for k in list(self._frames.keys())
+                    if isinstance(k, tuple) and k[0] == source_id and k in self._proxy_keys
+                ]
+            else:
+                if prev != scale:
+                    self._source_proxy_scales[source_id] = scale
+                    changed = True
+                # Purge full-res Python RAM frames (or mismatched proxy frames) for this source
+                keys_to_remove = [
+                    k for k in list(self._frames.keys())
+                    if isinstance(k, tuple) and k[0] == source_id and (prev != scale or k not in self._proxy_keys)
+                ]
+            for k in keys_to_remove:
+                self._used_bytes -= self._frame_bytes.pop(k, 0)
+                frame_data = self._frames.pop(k, None)
+                self._frame_mtimes.pop(k, None)
+                self._frame_access_times.pop(k, None)
+                self._proxy_keys.discard(k)
+                if isinstance(frame_data, np.ndarray):
+                    FrameBufferPool.instance().release(frame_data)
+
+        if self._is_rust_enabled() and hasattr(self._rust_engine, "set_source_proxy_scale"):
+            try:
+                self._rust_engine.set_source_proxy_scale(source_id, max(1, scale))
+            except Exception:
+                pass
+
+        if changed:
+            self.proxy_mode_changed.emit(source_id, max(1, scale))
+        self._emit_status()
+
+    def get_source_proxy_scale(self, source_id: str) -> int:
+        """Return active uniform proxy scale for source (1 = full-res, 2 = 1/2, 4 = 1/4)."""
+        if not source_id:
+            return 1
+        with self._lock:
+            return self._source_proxy_scales.get(source_id, 1)
+
+    def should_use_auto_proxy(self, source_id: str, width: int, height: int, window_frames: int = 12) -> int:
+        """
+        Determine if a source (e.g., 8K plate) requires uniform proxy mode to sustain real-time playback
+        within the active RAM budget. Returns 1 (full), 2 (1/2 res), or 4 (1/4 res).
+        """
+        if width <= 0 or height <= 0:
+            return 1
+        with self._lock:
+            budget = self._max_memory_bytes
+        frame_bytes_f16 = width * height * 8  # RGBA16F
+        needed = frame_bytes_f16 * max(4, window_frames)
+        if needed <= int(budget * 0.85):
+            return 1
+        if (needed // 4) <= int(budget * 0.85):
+            return 2
+        return 4
+
     def is_source_frame_proxy(self, source_id: str, frame: int) -> bool:
-        """Check if a specific source frame in RAM or Rust cache is a downsampled proxy."""
+        """Check if the frame currently served for (source_id, frame) is a downsampled proxy."""
         if not source_id:
             return False
         with self._lock:
-            if (source_id, frame) in self._proxy_keys:
-                return True
+            key = (source_id, frame)
+            if key in self._frames:
+                return key in self._proxy_keys
+            uniform_scale = self._source_proxy_scales.get(source_id, 1)
         if self._is_rust_enabled():
             rust_eng = self._rust_engine
             try:
+                if uniform_scale >= 2:
+                    return frame in rust_eng.get_cached_proxy_frames(source_id)
+                # Full-res takes priority in get_source_frame unless prefer_proxy=True
+                if hasattr(rust_eng, "get_ram_cached_frames") and frame in rust_eng.get_ram_cached_frames(source_id):
+                    return False
+                if frame in rust_eng.get_cached_frames(source_id):
+                    return False
                 if frame in rust_eng.get_cached_proxy_frames(source_id):
                     return True
             except Exception:
@@ -802,6 +926,8 @@ class RingBufferCache(QObject):
         if not source_id:
             return None
         with self._lock:
+            if self._source_proxy_scales.get(source_id, 1) >= 2:
+                prefer_proxy = True
             key = (source_id, frame)
             if not (not allow_proxy and key in self._proxy_keys):
                 ram_res = self._frames.get(key)
@@ -872,7 +998,10 @@ class RingBufferCache(QObject):
                 return True
         if self._is_rust_enabled():
             try:
-                if frame in self._rust_engine.get_cached_frames(source_id):
+                if hasattr(self._rust_engine, "get_ram_cached_frames"):
+                    if frame in self._rust_engine.get_ram_cached_frames(source_id):
+                        return True
+                elif frame in self._rust_engine.get_cached_frames(source_id):
                     return True
                 if frame in self._rust_engine.get_cached_proxy_frames(source_id):
                     return True
@@ -882,7 +1011,15 @@ class RingBufferCache(QObject):
 
     def has_source_frame_disk(self, source_id: str, frame: int) -> bool:
         """Check if frame is in Tier-2 Temp Disk cache specifically."""
-        if not self._disk_cache_enabled or not self._disk_cache or not source_id:
+        if not source_id:
+            return False
+        if self._is_rust_enabled() and hasattr(self._rust_engine, "get_disk_cached_frames"):
+            try:
+                if frame in self._rust_engine.get_disk_cached_frames(source_id):
+                    return True
+            except Exception:
+                pass
+        if not self._disk_cache_enabled or not self._disk_cache:
             return False
         return self._disk_cache.has(source_id, frame)
 
@@ -1021,6 +1158,7 @@ class RingBufferCache(QObject):
         if not source_id:
             return
         with self._lock:
+            self._source_proxy_scales.pop(source_id, None)
             keys_to_remove = [k for k in self._frames.keys() if isinstance(k, tuple) and k[0] == source_id]
             for k in keys_to_remove:
                 self._used_bytes -= self._frame_bytes.pop(k, 0)
@@ -1040,6 +1178,11 @@ class RingBufferCache(QObject):
 
         if self._disk_cache:
             self._disk_cache.clear_source(source_id)
+        if self._is_rust_enabled() and hasattr(self._rust_engine, "evict_source"):
+            try:
+                self._rust_engine.evict_source(source_id)
+            except Exception:
+                pass
         self._emit_status()
 
     def clear_source_frame(self, source_id: str, frame: int) -> None:

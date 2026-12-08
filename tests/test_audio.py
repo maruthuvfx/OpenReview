@@ -298,3 +298,52 @@ def test_micro_scrubber_deleted_qiodevice_recovery():
     engine._micro_scrubber = scrubber
     engine.scrub_frame(10)
 
+
+def test_streaming_pcm_backend_wav_and_master_clock(tmp_path):
+    """Verify StreamingPCMAudioBackend decodes PCM non-blockingly and reports master clock."""
+    import wave
+    import time
+    import numpy as np
+
+    wav_path = tmp_path / "test_48k.wav"
+    samples = np.zeros((48000, 2), dtype=np.int16)  # 1 second stereo
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(48000)
+        wf.writeframes(samples.tobytes())
+
+    engine = AudioEngine()
+    engine.set_sequence_context(start_frame=1001, fps=24.0)
+    assert engine.load_audio(str(wav_path)) is True
+
+    # Wait briefly for background decode thread
+    t0 = time.time()
+    while not engine._stream_backend.has_pcm() and time.time() - t0 < 2.0:
+        time.sleep(0.01)
+    assert engine._stream_backend.has_pcm() is True
+
+    engine.sync_to_frame(1025, is_playing=True, shuttle_speed=1.0)  # 1000ms
+    assert engine.is_playing is True
+    master_ms = engine.get_master_clock_ms()
+    assert master_ms is not None
+    assert 900 <= master_ms <= 1150
+
+    engine.pause(1025)
+    assert engine.is_playing is False
+    assert engine.get_master_clock_ms() is None
+
+
+def test_playback_clock_audio_mastered_sync():
+    """Verify PlaybackClock locks to audio_clock_provider in Realtime mode."""
+    from openreview.core.clock import PlaybackClock
+
+    clock = PlaybackClock(start_frame=1, end_frame=100, fps=24.0, play_all_frames=False)
+    clock.set_audio_clock_provider(lambda: 1000)  # 1.0s -> frame 25 at 24fps
+    clock._is_playing = True
+    clock._elapsed_timer.start()
+    clock._fps_timer.start()
+    clock._on_tick()
+
+    assert clock.current_frame == 25
+

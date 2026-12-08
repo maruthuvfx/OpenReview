@@ -141,3 +141,34 @@ def test_clock_loop_mode_cycle(qtbot):
     assert next_mode == "cycle"
     assert clock.loop_mode == "cycle"
 
+
+def test_playback_clock_realtime_vs_play_every_frame():
+    clock = PlaybackClock(start_frame=1001, end_frame=1100, fps=24.0, play_all_frames=False)
+    signals = []
+    clock.play_all_frames_changed.connect(lambda v: signals.append(v))
+
+    assert clock.play_all_frames is False
+    clock.set_play_all_frames(True)
+    assert clock.play_all_frames is True
+    assert signals == [True]
+
+    clock.set_play_all_frames(False)
+    assert clock.play_all_frames is False
+    assert signals == [True, False]
+
+
+def test_timeline_play_timing_pill_toggle(qtbot):
+    from openreview.widgets.timeline import TimelineWidget
+
+    clock = PlaybackClock(start_frame=1001, end_frame=1100, fps=24.0, play_all_frames=False)
+    tl = TimelineWidget(clock)
+    qtbot.addWidget(tl)
+
+    assert tl.btn_play_timing.text() == "RT"
+    tl.btn_play_timing.click()
+    assert clock.play_all_frames is True
+    assert tl.btn_play_timing.text() == "ALL"
+    tl.btn_play_timing.click()
+    assert clock.play_all_frames is False
+    assert tl.btn_play_timing.text() == "RT"
+

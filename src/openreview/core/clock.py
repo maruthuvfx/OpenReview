@@ -28,6 +28,7 @@ class PlaybackClock(QObject):
     in_out_changed = Signal(int, int)  # in_frame, out_frame
     shuttle_speed_changed = Signal(float)  # multiplier, e.g. 1.0, 2.0, -1.0
     loop_mode_changed = Signal(str)  # 'cycle', 'ping-pong', 'once'
+    play_all_frames_changed = Signal(bool)  # True = Play Every Frame, False = Realtime
     bookmarks_changed = Signal(set)  # set of bookmarked frame ints
 
     def __init__(
@@ -52,6 +53,7 @@ class PlaybackClock(QObject):
 
         self._is_playing = False
         self._play_all_frames = play_all_frames
+        self._audio_clock_provider = None
 
         # High-resolution timing
         self._timer = QTimer(self)
@@ -125,7 +127,14 @@ class PlaybackClock(QObject):
         return self._play_all_frames
 
     def set_play_all_frames(self, enabled: bool) -> None:
-        self._play_all_frames = bool(enabled)
+        val = bool(enabled)
+        if self._play_all_frames != val:
+            self._play_all_frames = val
+            self.play_all_frames_changed.emit(self._play_all_frames)
+
+    def set_audio_clock_provider(self, provider) -> None:
+        """Register an optional callback returning hardware audio clock in ms for audio-mastered sync."""
+        self._audio_clock_provider = provider
 
     # --------------------------------------------------------------------------
     # Playback Controls
@@ -483,6 +492,35 @@ class PlaybackClock(QObject):
         timer_interval_ms = self._timer.interval()
         half_tick_ns = (timer_interval_ms * 1_000_000.0) * 0.5
 
+        if not self._play_all_frames and abs(self._shuttle_speed - 1.0) < 0.01 and self._audio_clock_provider is not None:
+            try:
+                audio_ms = self._audio_clock_provider()
+            except Exception:
+                audio_ms = None
+            if audio_ms is not None and audio_ms >= 0:
+                audio_frame = self._start_frame + int(round((audio_ms / 1000.0) * self._fps))
+                if self._loop_mode == "cycle":
+                    span = max(1, self._out_frame - self._in_frame + 1)
+                    if audio_frame > self._out_frame:
+                        audio_frame = self._in_frame + ((audio_frame - self._in_frame) % span)
+                    elif audio_frame < self._in_frame:
+                        audio_frame = self._in_frame
+                elif self._loop_mode == "once" and audio_frame > self._out_frame:
+                    self.set_frame(self._out_frame)
+                    self.pause()
+                    return
+                if audio_frame != self._current_frame and self._in_frame <= audio_frame <= self._out_frame:
+                    self.set_frame(audio_frame)
+                    self._frame_counter += 1
+                    self._accumulated_ns = 0.0
+                    elapsed_ms = self._fps_timer.elapsed()
+                    if elapsed_ms >= 500:
+                        self._measured_fps = (self._frame_counter * 1000.0) / elapsed_ms
+                        self._frame_counter = 0
+                        self._fps_timer.restart()
+                        self.fps_measured.emit(round(self._measured_fps, 2))
+                    return
+
         frames_to_advance = 0
         if self._play_all_frames:
             if self._accumulated_ns >= (frame_duration_ns - half_tick_ns):
@@ -524,7 +562,7 @@ class PlaybackClock(QObject):
                     return
 
             self.set_frame(new_frame)
-            self._frame_counter += frames_to_advance
+            self._frame_counter += 1
 
         # Update FPS readout once per 500ms
         elapsed_ms = self._fps_timer.elapsed()

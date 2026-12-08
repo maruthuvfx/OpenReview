@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/maruthuvfx/OpenReview/releases/latest"><img src="https://img.shields.io/badge/Release-v2.1.0-007acc?style=flat-square&logo=github" alt="Release v2.1.0" /></a>
+  <a href="https://github.com/maruthuvfx/OpenReview/releases/latest"><img src="https://img.shields.io/badge/Release-v2.2.0-007acc?style=flat-square&logo=github" alt="Release v2.2.0" /></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="License: MIT" /></a>
   <a href="https://python.org"><img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=flat-square&logo=python" alt="Python 3.10+" /></a>
   <a href="https://www.qt.io/"><img src="https://img.shields.io/badge/GUI-PySide6%20%7C%20Qt6-green.svg?style=flat-square&logo=qt" alt="PySide6 / Qt6" /></a>
@@ -38,21 +38,23 @@
 
 ## 📦 Binary Downloads & Distribution Matrix
 
-Pre-built standalone distributions for **OpenReview v2.1.0** are hosted directly on **[GitHub Releases](https://github.com/maruthuvfx/OpenReview/releases/tag/v2.1.0)**.
+Pre-built standalone distributions for **OpenReview v2.2.0** are hosted directly on **[GitHub Releases](https://github.com/maruthuvfx/OpenReview/releases/tag/v2.2.0)**.
 
 | Platform / Edition | Package Format | Target Architecture | Description | Download |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows 64-bit** | `.msi` Installer | `x86_64` (Win 10/11) | Full interactive Windows installer with Start Menu shortcut, desktop icon, and file associations. | [**Download .msi**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.1.0/OpenReview-2.1.0-win64.msi) |
-| **Windows 64-bit Portable** | `.zip` Archive | `x86_64` (Win 10/11) | Zero-install standalone directory. Unzip anywhere and double-click `OpenReview.exe` to run. | [**Download .zip**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.1.0/OpenReview-2.1.0-win64-portable.zip) |
-| **Linux (Debian / Ubuntu)** | `.deb` Package | `amd64` (Ubuntu 20.04+, Debian 11+) | Native Debian package installing desktop integration, `/opt/openreview`, and terminal launcher. | [**Download .deb**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.1.0/openreview_2.1.0_amd64.deb) |
-| **Linux (RHEL / Fedora)** | `.rpm` Package | `x86_64` (RHEL 8/9, Rocky, Fedora) | Standard RedHat package with system desktop entry, MIME types, and icon deployment. | [**Download .rpm**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.1.0/openreview-2.1.0-1.x86_64.rpm) |
+| **Windows 64-bit** | `.msi` Installer | `x86_64` (Win 10/11) | Full interactive Windows installer with Start Menu shortcut, desktop icon, and file associations. | [**Download .msi**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.2.0/OpenReview-2.2.0-win64.msi) |
+| **Windows 64-bit Portable** | `.zip` Archive | `x86_64` (Win 10/11) | Zero-install standalone directory. Unzip anywhere and double-click `OpenReview.exe` to run. | [**Download .zip**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.2.0/OpenReview-2.2.0-win64-portable.zip) |
+| **Linux (Debian / Ubuntu)** | `.deb` Package | `amd64` (Ubuntu 20.04+, Debian 11+) | Native Debian package installing desktop integration, `/opt/openreview`, and terminal launcher. | [**Download .deb**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.2.0/openreview_2.2.0_amd64.deb) |
+| **Linux (RHEL / Fedora)** | `.rpm` Package | `x86_64` (RHEL 8/9, Rocky, Fedora) | Standard RedHat package with system desktop entry, MIME types, and icon deployment. | [**Download .rpm**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.2.0/openreview-2.2.0-1.x86_64.rpm) |
 | **Python Source** | PyPI / Editable | Cross-platform | Run directly from source in any Python 3.10+ virtual environment. | `pip install -e .` |
 
 ---
 
 ## 🚀 Key Studio Capabilities
 
-- **Hardware-Accelerated OpenGL 3.3+ Viewport**: Double-buffered Asynchronous Pixel Buffer Object (PBO) DMA texture streaming, native `RGBA16F` / `RGBA32F` floating-point textures, sub-pixel bilinear and nearest filtering, and two-tier RAM (`RingBufferCache`) + persistent `DiskCache` prefetching.
+- **3-Tier Native Rust + Python Caching & 8K Proxy Engine**: Compiled Rust `openreview_engine` with Rayon zero-GIL decoding, Tier-1 RAM ring buffer, Tier-2 LZ4 NVMe disk spillover, and Uniform Proxy downscaling (1/2, 1/4) with locked aspect-ratio preservation for 1,000+ frame 8K+ plates.
+- **Multi-Track Editorial Timeline Mode (`F10`) & Conform**: Full NLE timeline workspace with unlimited video/audio tracks, CMX 3600 EDL/XML/AAF/OpenTimelineIO conform, stackable GPU soft effects, and bidirectional editorial cut list spreadsheet.
+- **Hardware-Accelerated OpenGL 3.3+ Viewport**: Double-buffered Asynchronous Pixel Buffer Object (PBO) DMA texture streaming, native `RGBA16F` / `RGBA32F` floating-point textures, and sub-pixel bilinear and nearest filtering.
 - **Async Source Loader**: Multi-threaded non-blocking loader for massive multi-part OpenEXR sequences and high-bitrate video containers with real-time progress and cancellation tokens.
 - **9-Stage GLSL Color Pipeline**: Seamless OpenColorIO v2 (ACES 1.3 / 2.0, ACEScg, ARRI LogC, Cineon, Rec.709, sRGB), F-stop Exposure ($2^{\text{EV}}$), Gain, Offset, Gamma, 18% Midpoint Pivot Contrast, Hue rotation, Saturation, hardware 3D LUTs (`.cube`, `.3dl`), ASC CDL (`.cdl`, `.cc`, `.ccc`), Invert (`Shift+I`), and Out-of-Range zebra warnings.
 - **Angled A/B Split Wipes & Difference QC**: Multi-angle split wipe controller (`W`), Difference & Inverted Difference modes with interactive multiplier boost for plate-to-comp alignment and grain inspection.
@@ -107,6 +109,26 @@ Pre-built standalone distributions for **OpenReview v2.1.0** are hosted directly
 <td width="50%" valign="top">
   <img src="docs/html/assets/screenshots/dialog_about.png" alt="About Dialog & Licenses" />
   <p align="center"><em><strong>Figure 9: Studio About & License Inspector (`F1`)</strong><br>Comprehensive architecture telemetry, author attribution (Maruthu Chakravarthi), and interactive open-source license browser.</em></p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+  <img src="docs/html/assets/screenshots/dialog_preferences_cache.png" alt="3-Tier Rust+Python Cache & Proxy Preferences" />
+  <p align="center"><em><strong>Figure 10: 3-Tier Rust+Python Cache &amp; 8K Proxy Engine</strong><br>Configurable RAM budget, Tier-2 LZ4 NVMe disk spillover, and automatic/uniform proxy scaling for 8K+ sequences.</em></p>
+</td>
+<td width="50%" valign="top">
+  <img src="docs/html/assets/screenshots/viewport_stack_aspect_ratio.png" alt="Locked Proxy Aspect Ratio & Stack Wipe" />
+  <p align="center"><em><strong>Figure 11: Locked Proxy Aspect Ratio &amp; Stack Fitting</strong><br>Proxy scales (1/2, 1/4) preserve exact logical dimensions while Stack/Wipe layers letterbox/pillarbox cleanly without stretching.</em></p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+  <img src="docs/html/assets/screenshots/timeline_mode_workspace.png" alt="Multi-Track Timeline Mode" />
+  <p align="center"><em><strong>Figure 12: Multi-Track Editorial Timeline Mode (`F10`)</strong><br>Unlimited video &amp; audio tracks, EDL/XML/AAF/OTIO conform, stackable GPU soft effects, and cut list spreadsheet.</em></p>
+</td>
+<td width="50%" valign="top">
+  <img src="docs/html/assets/screenshots/hud_scopes_async.png" alt="Asynchronous Waveform and Vectorscope" />
+  <p align="center"><em><strong>Figure 13: Off-Thread Waveform &amp; Vectorscope Scopes</strong><br>Real-time RGB Overlay, Parade, Luma, and Rec.709 Vectorscope phosphor traces with zero viewport stutter.</em></p>
 </td>
 </tr>
 </table>

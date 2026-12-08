@@ -31,7 +31,7 @@ impl OpenReviewEngine {
     #[new]
     #[pyo3(signature = (ram_limit_mb=8192, worker_threads=0))]
     pub fn new(ram_limit_mb: usize, worker_threads: usize) -> Self {
-        let cache = Arc::new(TieredCache::new(ram_limit_mb, None));
+        let cache = TieredCache::new(ram_limit_mb, None);
         let scheduler = PrefetchScheduler::new(Arc::clone(&cache), worker_threads);
 
         Self { cache, scheduler }
@@ -203,8 +203,8 @@ impl OpenReviewEngine {
     }
 
     /// Store a downsampled proxy frame into the proxy cache.
-    #[pyo3(signature = (source_id, frame, frame_obj, layer="beauty"))]
-    pub fn put_proxy_frame(&self, source_id: &str, frame: i32, frame_obj: &NativeFrame, layer: &str) {
+    #[pyo3(signature = (source_id, frame, frame_obj, layer="beauty", scale=2))]
+    pub fn put_proxy_frame(&self, source_id: &str, frame: i32, frame_obj: &NativeFrame, layer: &str, scale: u32) {
         let lyr = if layer.is_empty() { "beauty" } else { layer };
         let native = Arc::new(NativeFrame {
             width: frame_obj.width,
@@ -213,7 +213,7 @@ impl OpenReviewEngine {
             is_f16: frame_obj.is_f16,
             data: Arc::clone(&frame_obj.data),
         });
-        self.cache.put_proxy_frame(source_id, lyr, frame, native);
+        self.cache.put_proxy_frame(source_id, lyr, frame, scale, native);
     }
 
     /// Asynchronously prefetch a batch of sequence frames on native worker threads.
@@ -235,11 +235,25 @@ impl OpenReviewEngine {
         self.scheduler.cancel_all();
     }
 
-    /// Query which full-res frames are currently cached for a given source.
+    /// Query which full-res frames are currently cached (RAM + Disk) for a given source.
     #[pyo3(signature = (source_id, layer="beauty"))]
     pub fn get_cached_frames(&self, source_id: &str, layer: &str) -> Vec<i32> {
         let lyr = if layer.is_empty() { "beauty" } else { layer };
         self.cache.get_cached_frames(source_id, lyr)
+    }
+
+    /// Query which full-res frames are currently in Tier-1 RAM for a given source.
+    #[pyo3(signature = (source_id, layer="beauty"))]
+    pub fn get_ram_cached_frames(&self, source_id: &str, layer: &str) -> Vec<i32> {
+        let lyr = if layer.is_empty() { "beauty" } else { layer };
+        self.cache.get_ram_cached_frames(source_id, lyr)
+    }
+
+    /// Query which full-res frames are currently in Tier-2 LZ4 disk cache for a given source.
+    #[pyo3(signature = (source_id, layer="beauty"))]
+    pub fn get_disk_cached_frames(&self, source_id: &str, layer: &str) -> Vec<i32> {
+        let lyr = if layer.is_empty() { "beauty" } else { layer };
+        self.cache.get_disk_cached_frames(source_id, lyr)
     }
 
     /// Query which proxy frames are currently cached for a given source.
@@ -254,9 +268,39 @@ impl OpenReviewEngine {
         self.cache.set_ram_limit_mb(mb);
     }
 
+    /// Update Tier-2 LZ4 disk cache budget in MB.
+    pub fn set_disk_limit_mb(&self, mb: usize) {
+        self.cache.set_disk_limit_mb(mb);
+    }
+
+    /// Update Tier-2 LZ4 disk cache directory.
+    pub fn set_disk_cache_dir(&self, path: &str) {
+        self.cache.set_disk_cache_dir(PathBuf::from(path));
+    }
+
     /// Query current RAM used by the native tiered cache in bytes.
     pub fn get_used_ram_bytes(&self) -> usize {
         self.cache.get_used_ram_bytes()
+    }
+
+    /// Query current disk space used by the native LZ4 disk cache in bytes.
+    pub fn get_used_disk_bytes(&self) -> usize {
+        self.cache.get_used_disk_bytes()
+    }
+
+    /// Set uniform proxy scale for a source (1 = full-res, 2 = 1/2, 4 = 1/4) and purge mismatched frames.
+    pub fn set_source_proxy_scale(&self, source_id: &str, scale: u32) {
+        self.cache.set_source_proxy_scale(source_id, scale);
+    }
+
+    /// Get uniform proxy scale for a source (1 = full-res).
+    pub fn get_source_proxy_scale(&self, source_id: &str) -> u32 {
+        self.cache.get_source_proxy_scale(source_id)
+    }
+
+    /// Evict all RAM, proxy, and disk entries for a specific source.
+    pub fn evict_source(&self, source_id: &str) {
+        self.cache.evict_source(source_id);
     }
 
     /// Evict cached frames based on current playhead position.

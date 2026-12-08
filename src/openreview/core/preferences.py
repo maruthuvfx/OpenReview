@@ -44,13 +44,14 @@ class UserPreferences:
     start_fullscreen: bool = False
     canvas_scrub_enabled: bool = True
     auto_retime_mismatched_fps: bool = True
-    play_all_frames: bool = True
+    play_all_frames: bool = False  # False = Realtime (drop frames to keep sync), True = Play Every Frame
     default_brush_width: float = 6.0
 
     # Caching
     default_cache_mode: str = "play_ahead"  # "off", "play_ahead", "region", "all"
     cache_toggle_mode: str = "region"  # "region", "play_ahead", "all", "last_active"
     auto_ram_budget: bool = True
+    auto_ram_pct: int = 75  # 70-80% of installed system RAM
     lookahead_cache_gb: float = 4.0
     region_cache_gb: float = 4.0
     lookahead_behind_pct: float = 20.0
@@ -117,6 +118,12 @@ class UserPreferences:
 
     # Console & Diagnostics
     console_auto_open_on_error: bool = True
+
+    # Software Updates
+    auto_check_updates: bool = True
+    auto_install_updates: bool = False
+    update_channel: str = "github"  # "github" or "studio"
+    update_custom_url: str = ""
 
     # PDF Review Sheet Generation & Layouting
     pdf_title: str = "OpenReview - VFX Review Sheet"

@@ -107,6 +107,7 @@ uniform float uWipePos;             // 0.0 to 1.0
 uniform vec2 uWipeCenter;           // Center/pivot point of the wipe divider line (0.0 to 1.0)
 uniform float uWipeAngle;           // Angle in radians
 uniform float uAspect;              // Media aspect ratio (width / height)
+uniform vec2 uLayerBFitScale;       // Aspect-preserving UV scale for Layer B relative to Layer A (default 1,1)
 uniform float uDiffBoost;           // Multiplier for difference mode
 uniform float uStackMix;            // Onion skin mix (0.0 to 1.0)
 uniform vec4 uLayerAChannels;       // Active channels for Layer A (x=R, y=G, z=B, w=A)
@@ -472,6 +473,16 @@ vec4 sample_layer_a(vec2 coord) {
     return col;
 }
 
+// Sample Layer B with GPU aspect-preserving letterbox/pillarbox fit relative to Layer A
+vec4 sample_layer_b(vec2 coord) {
+    vec2 s = max(uLayerBFitScale, vec2(0.0001));
+    vec2 uv = (coord - vec2(0.5)) * s + vec2(0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    return texture(uTextureB, uv);
+}
+
 // Evaluate matte channel expressions (affects ONLY the RGBA matte layer)
 // __EVAL_MATTE_CHANNELS_PLACEHOLDER__
 vec4 eval_matte_channels(vec4 mRaw, vec2 sCoord) {
@@ -497,7 +508,7 @@ void main()
     // 0. Stereo 3D Display Logic (Texture A = Left Eye, Texture B = Right Eye)
     if (uStereoMode > 0) {
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = uHasTextureB ? texture(uTextureB, tc) : colA;
+        vec4 colB = uHasTextureB ? sample_layer_b(tc) : colA;
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
 
@@ -546,7 +557,7 @@ void main()
         float wipeFactor = smoothstep(-delta * 0.5, delta * 0.5, d);
 
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
 
@@ -576,7 +587,7 @@ void main()
         } else {
             if (TexCoord.y >= 0.25 && TexCoord.y <= 0.75) {
                 vec2 sampleCoord = vec2((TexCoord.x - 0.5) * 2.0, (TexCoord.y - 0.25) * 2.0);
-                vec4 colB = texture(uTextureB, sampleCoord);
+                vec4 colB = sample_layer_b(sampleCoord);
                 linearRgb = to_linear_space(colB.rgb);
                 finalAlpha = colB.a;
             } else {
@@ -588,7 +599,7 @@ void main()
     else if (uComparisonMode == 3 && uHasTextureB) {
         // Difference Mode in scene-linear space
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
         vec3 diff = abs(linA - linB) * uDiffBoost;
@@ -603,7 +614,7 @@ void main()
     else if (uComparisonMode == 4 && uHasTextureB) {
         // Over (Alpha Composite with Onion Skin Mix in scene-linear space)
         vec4 rawA = texture(uTextureA, tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(rawA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
         float alphaA = (uLayerAChannels.w > 0.5) ? rawA.a : 1.0;
@@ -618,7 +629,7 @@ void main()
     else if (uComparisonMode == 5 && uHasTextureB) {
         // Add Mode in scene-linear space
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
         linearRgb = (linA + linB) * uDiffBoost;
@@ -627,7 +638,7 @@ void main()
     else if (uComparisonMode == 6 && uHasTextureB) {
         // Difference (Inverted) Mode in scene-linear space
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
         linearRgb = clamp(vec3(1.0) - abs(linA - linB) * uDiffBoost, 0.0, 1.0);
@@ -643,7 +654,7 @@ void main()
         float wipeFactor = smoothstep(radius - delta * 0.5, radius + delta * 0.5, dist);
 
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
 
@@ -662,7 +673,7 @@ void main()
     else if (uComparisonMode == 9 && uHasTextureB) {
         // Multiply Blend Mode in scene-linear space
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
         linearRgb = linA * linB * uDiffBoost;
@@ -671,7 +682,7 @@ void main()
     else if (uComparisonMode == 10 && uHasTextureB) {
         // Screen Blend Mode in scene-linear space
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
         linearRgb = (vec3(1.0) - (vec3(1.0) - clamp(linA, 0.0, 1.0)) * (vec3(1.0) - clamp(linB, 0.0, 1.0))) * uDiffBoost;
@@ -680,7 +691,7 @@ void main()
     else if (uComparisonMode == 11 && uHasTextureB) {
         // Overlay Blend Mode in scene-linear space
         vec4 colA = sample_layer_a(tc);
-        vec4 colB = texture(uTextureB, tc);
+        vec4 colB = sample_layer_b(tc);
         vec3 linA = to_linear_space(colA.rgb);
         vec3 linB = to_linear_space(colB.rgb);
         vec3 cA = clamp(linA, 0.0, 1.0);
@@ -744,7 +755,7 @@ void main()
         }
     } else if (uQcMode == 4 && uHasTextureB) {
         vec2 hpOff = vec2(max(1.0, uQcHighpassRadius) * 0.001);
-        vec4 colB = texture(uTextureB, sCoord);
+        vec4 colB = sample_layer_b(sCoord);
         vec3 linB = to_linear_space(colB.rgb);
         vec3 b4B = (texture(uTextureB, clamp(sCoord + vec2(hpOff.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
                     texture(uTextureB, clamp(sCoord - vec2(hpOff.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
@@ -767,7 +778,7 @@ void main()
             linearRgb = abs(linearRgb - to_linear_space(bB)) * uQcGrainBoost;
         } else {
             if (uQcGrainCompareMode == 1 && uHasTextureB && !uQcComparePlates) {
-                vec4 colB = texture(uTextureB, sCoord);
+                vec4 colB = sample_layer_b(sCoord);
                 vec3 linB = to_linear_space(colB.rgb);
                 vec3 bB = (texture(uTextureB, clamp(sCoord + vec2(gOff.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
                            texture(uTextureB, clamp(sCoord - vec2(gOff.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
@@ -781,7 +792,7 @@ void main()
                            sample_layer_a(clamp(sCoord - vec2(0.0, gOff.y), vec2(0.0), vec2(1.0))).rgb) * 0.25;
                 vec3 gA = abs(linearRgb - to_linear_space(bA));
 
-                vec4 colB = texture(uTextureB, sCoord);
+                vec4 colB = sample_layer_b(sCoord);
                 vec3 linB = to_linear_space(colB.rgb);
                 vec3 bB = (texture(uTextureB, clamp(sCoord + vec2(gOff.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
                            texture(uTextureB, clamp(sCoord - vec2(gOff.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
@@ -967,7 +978,7 @@ void main()
     }
     // 6. Comp Difference with Plate Mode (Red Constant Overlay where plates differ) - Left Comp only!
     if (!isRightPlate && uQcMode == 8 && uHasTextureB) {
-        vec4 colB = texture(uTextureB, sCoord);
+        vec4 colB = sample_layer_b(sCoord);
         vec3 linB = to_linear_space(colB.rgb);
         float diffAmt = length(linearRgb - linB);
         if (diffAmt > 0.005) {

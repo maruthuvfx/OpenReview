@@ -10,12 +10,13 @@ import sys
 import math
 import colorsys
 import logging
+import threading
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 from typing import Optional, List, Dict, Any, Set
 import numpy as np
-from PySide6.QtCore import Qt, QPoint, QTimer
+from PySide6.QtCore import Qt, QPoint, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut, QAction, QKeyEvent, QActionGroup
 from PySide6.QtWidgets import (
     QApplication,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QToolBar,
     QLabel,
+    QPushButton,
     QFileDialog,
     QMessageBox,
     QLineEdit,
@@ -149,6 +151,9 @@ logger = logging.getLogger("openreview")
 class MainWindow(QMainWindow):
     """Primary OpenReview Desktop Application Window."""
 
+    _update_check_finished = Signal(object)
+    _update_stage_finished = Signal(bool, str, bool, str)
+
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setWindowTitle("OpenReview - Professional VFX Review & Playback [ACEScg / OCIO v2]")
@@ -192,7 +197,7 @@ class MainWindow(QMainWindow):
             self.installEventFilter(self.shortcut_mgr)
 
         self.clock = PlaybackClock(start_frame=1001, end_frame=1200, fps=prefs.default_fps, parent=self)
-        self.clock.set_play_all_frames(getattr(prefs, "play_all_frames", True))
+        self.clock.set_play_all_frames(getattr(prefs, "play_all_frames", False))
         initial_cache_mode = CacheMode(getattr(prefs, "default_cache_mode", "off"))
         self._last_active_cache_mode = CacheMode.REGION
         self._active_view_is_sequence: bool = False
@@ -208,6 +213,7 @@ class MainWindow(QMainWindow):
             lookbehind_frames=int(getattr(prefs, "prefetch_buffer_size", 48) * (prefs.lookahead_behind_pct / 100.0)),
             mode=initial_cache_mode,
             auto_memory_budget=use_auto_ram,
+            auto_ram_pct=getattr(prefs, "auto_ram_pct", 75),
             enable_disk_cache=enable_disk,
             max_disk_mb=disk_gb * 1024.0,
             disk_cache_dir=disk_cache_dir,
@@ -229,6 +235,7 @@ class MainWindow(QMainWindow):
         self.audio_engine = AudioEngine(self)
         self.sync_engine = DailiesSyncEngine(self)
         self.audio_engine.set_sequence_context(self.clock.start_frame, self.clock.fps)
+        self.clock.set_audio_clock_provider(self.audio_engine.get_master_clock_ms)
 
         # Session & Media Tracking
         self._current_media_path: Optional[str] = None
@@ -277,6 +284,24 @@ class MainWindow(QMainWindow):
 
         # 3. Wire Signals & Engine Loops
         self._connect_signals()
+
+        # Background Software Update Notification & Optional Auto-Staging
+        self._staged_update_script: Optional[str] = None
+        self._staged_update_file: Optional[str] = None
+        self._latest_update_info = None
+        self._update_notify_btn = QPushButton("")
+        self._update_notify_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_notify_btn.setStyleSheet(
+            "QPushButton { background-color: #1f5f3b; color: #e8fff0; border: 1px solid #2ecc71; "
+            "border-radius: 3px; padding: 2px 10px; font-weight: bold; font-size: 11px; }"
+            "QPushButton:hover { background-color: #27ae60; }"
+        )
+        self._update_notify_btn.hide()
+        self._update_notify_btn.clicked.connect(self._on_update_notification_clicked)
+        self.statusBar().addPermanentWidget(self._update_notify_btn)
+        self._update_check_finished.connect(self._on_background_update_checked)
+        self._update_stage_finished.connect(self._on_background_update_staged)
+        QTimer.singleShot(2500, self._start_background_update_check)
 
         # Apply Startup Preferences
         init_cache_mode = CacheMode(getattr(prefs, "default_cache_mode", "off"))
@@ -1106,14 +1131,37 @@ class MainWindow(QMainWindow):
         set_fps_act = play_mode_sub.addAction("Set Frame Rate... (Shift+F)")
         set_fps_act.triggered.connect(self._on_choose_frame_rate)
         play_mode_sub.addSeparator()
-        self.play_all_frames_act = play_mode_sub.addAction("Play Every Frame (Frame-Accurate Realtime)")
+        timing_grp = QActionGroup(self)
+        timing_grp.setExclusive(True)
+
+        self.realtime_playback_act = play_mode_sub.addAction("Realtime (Drop Frames to Keep Sync)")
+        self.realtime_playback_act.setCheckable(True)
+        self.realtime_playback_act.setChecked(not self.clock.play_all_frames)
+        timing_grp.addAction(self.realtime_playback_act)
+
+        self.play_all_frames_act = play_mode_sub.addAction("Play Every Frame (No Skips)")
         self.play_all_frames_act.setCheckable(True)
         self.play_all_frames_act.setChecked(self.clock.play_all_frames)
-        def _on_play_all_toggled(enabled: bool):
+        timing_grp.addAction(self.play_all_frames_act)
+
+        def _set_play_all_mode(enabled: bool):
             self.clock.set_play_all_frames(enabled)
-            self.pref_mgr.prefs.play_all_frames = enabled
+            self.pref_mgr.prefs.play_all_frames = bool(enabled)
             self.pref_mgr.save()
-        self.play_all_frames_act.toggled.connect(_on_play_all_toggled)
+
+        self.realtime_playback_act.triggered.connect(lambda checked=False: _set_play_all_mode(False))
+        self.play_all_frames_act.triggered.connect(lambda checked=False: _set_play_all_mode(True))
+
+        def _sync_play_mode_actions(play_all: bool):
+            self.realtime_playback_act.blockSignals(True)
+            self.play_all_frames_act.blockSignals(True)
+            self.realtime_playback_act.setChecked(not play_all)
+            self.play_all_frames_act.setChecked(play_all)
+            self.realtime_playback_act.blockSignals(False)
+            self.play_all_frames_act.blockSignals(False)
+            self.pref_mgr.prefs.play_all_frames = bool(play_all)
+
+        self.clock.play_all_frames_changed.connect(_sync_play_mode_actions)
 
         review_menu.addSeparator()
 
@@ -2046,11 +2094,11 @@ class MainWindow(QMainWindow):
             return
 
         # Always store decoded frame in cache so work is never discarded
-        if hasattr(self, "cache") and self.cache and not is_proxy:
+        if hasattr(self, "cache") and self.cache:
             if source_id:
-                self.cache.put_source_frame(source_id, source_frame, data, is_proxy=False, force=True)
+                self.cache.put_source_frame(source_id, source_frame, data, is_proxy=is_proxy, force=(not is_proxy))
             else:
-                self.cache.put_frame(timeline_frame, data, is_proxy=False, force=True)
+                self.cache.put_frame(timeline_frame, data, is_proxy=is_proxy, force=(not is_proxy))
 
         if self.clock.current_frame != timeline_frame:
             return
@@ -2064,37 +2112,46 @@ class MainWindow(QMainWindow):
                 native_w = data.shape[1]
                 native_h = data.shape[0]
 
-        logical_size = (native_w, native_h) if is_proxy and native_w > 0 else None
+        logical_size = (native_w, native_h) if native_w > 0 and native_h > 0 else None
 
         viewable = self.session_graph.get_active_viewable() if hasattr(self, "session_graph") else None
         if isinstance(viewable, SequenceView):
             source, src_frame = viewable.resolve_frame(timeline_frame, self.session_graph.sources)
             if source and (source.id == source_id or not source_id):
                 self._update_pinned_frame(source.id, source_frame)
-                seq_w, seq_h = viewable.get_format(self.session_graph.sources)
-                disp_data = conform_frame_to_format(data, seq_w, seq_h)
-                self.viewport.set_primary_frame(timeline_frame, disp_data, logical_size=(seq_w, seq_h), is_proxy=is_proxy)
-                self._update_resolution_status(f"{seq_w}x{seq_h}" + (" (Proxy)" if is_proxy else ""))
-                self._update_hud_scopes(disp_data)
+                src_w = source.width if source.width > 0 else native_w
+                src_h = source.height if source.height > 0 else native_h
+                self.viewport.set_primary_frame(timeline_frame, data, logical_size=(src_w, src_h), is_proxy=is_proxy)
+                self._update_resolution_status(f"{src_w}x{src_h}" + (" (Proxy)" if is_proxy else ""))
+                self._update_hud_scopes(data)
         elif isinstance(viewable, StackView):
             layer_a = viewable.get_layer_a(self.session_graph.sources)
             layer_b = viewable.get_layer_b(self.session_graph.sources)
-            stk_w, stk_h = viewable.get_format(self.session_graph.sources)
-            if layer_a and (layer_a.id == source_id or not source_id):
+            is_switch_b = (viewable.compare_mode == "switch" and viewable.current_layer_index == viewable.index_b)
+            if is_switch_b and layer_b and (layer_b.id == source_id or not source_id):
+                self._update_pinned_frame(layer_b.id, source_frame)
+                bw = layer_b.width if layer_b.width > 0 else native_w
+                bh = layer_b.height if layer_b.height > 0 else native_h
+                self.viewport.set_primary_frame(timeline_frame, data, logical_size=(bw, bh), is_proxy=is_proxy)
+                self._update_resolution_status(f"{bw}x{bh}" + (" (Proxy)" if is_proxy else ""))
+                self._update_hud_scopes(data)
+            elif layer_a and (layer_a.id == source_id or not source_id):
                 self._update_pinned_frame(layer_a.id, source_frame)
-                disp_a = conform_frame_to_format(data, stk_w, stk_h)
-                self.viewport.set_primary_frame(timeline_frame, disp_a, logical_size=(stk_w, stk_h), is_proxy=is_proxy)
-                self._update_resolution_status(f"{stk_w}x{stk_h}" + (" (Proxy)" if is_proxy else ""))
-                self._update_hud_scopes(disp_a)
+                aw = layer_a.width if layer_a.width > 0 else native_w
+                ah = layer_a.height if layer_a.height > 0 else native_h
+                self.viewport.set_primary_frame(timeline_frame, data, logical_size=(aw, ah), is_proxy=is_proxy)
+                self._update_resolution_status(f"{aw}x{ah}" + (" (Proxy)" if is_proxy else ""))
+                self._update_hud_scopes(data)
             elif layer_b and layer_b.id == source_id:
-                disp_b = conform_frame_to_format(data, stk_w, stk_h)
-                self.viewport.set_reference_frame(disp_b)
+                bw = layer_b.width if layer_b.width > 0 else native_w
+                bh = layer_b.height if layer_b.height > 0 else native_h
+                self.viewport.set_reference_frame(data, logical_size=(bw, bh))
         else:
             self._update_pinned_frame(source_id or None, timeline_frame)
             self.viewport.set_primary_frame(timeline_frame, data, logical_size=logical_size, is_proxy=is_proxy)
             if hasattr(data, "shape") and len(data.shape) >= 2:
-                pw = native_w if is_proxy else data.shape[1]
-                ph = native_h if is_proxy else data.shape[0]
+                pw = native_w if native_w > 0 else data.shape[1]
+                ph = native_h if native_h > 0 else data.shape[0]
                 self._update_resolution_status(f"{pw}x{ph}" + (" (Proxy)" if is_proxy else ""))
             self._update_hud_scopes(data)
 
@@ -2114,7 +2171,8 @@ class MainWindow(QMainWindow):
             return
 
         viewable = self.session_graph.get_active_viewable() if hasattr(self, "session_graph") else None
-        sync_read_allowed = not getattr(self, "_async_drop_active", False)
+        is_playing_now = bool(getattr(self.clock, "is_playing", False))
+        sync_read_allowed = (not getattr(self, "_async_drop_active", False)) and (not is_playing_now)
         is_fast_transport = (
             self._is_scrubbing
             or abs(getattr(self.clock, "shuttle_speed", 1.0)) > 2.0
@@ -2134,16 +2192,23 @@ class MainWindow(QMainWindow):
             is_proxy = False
             if source:
                 self.cache.set_active_source(source.id)
-                data = self.cache.get_source_frame(source.id, src_frame, prefer_proxy=prefer_proxy)
+                src_proxy_scale = self.cache.get_source_proxy_scale(source.id) if hasattr(self.cache, "get_source_proxy_scale") else 1
+                if src_proxy_scale <= 1 and is_playing_now and hasattr(self.cache, "should_use_auto_proxy"):
+                    auto_s = self.cache.should_use_auto_proxy(source.id, source.width, source.height)
+                    if auto_s >= 2:
+                        self.cache.set_source_proxy_scale(source.id, auto_s)
+                        src_proxy_scale = auto_s
+                use_proxy = prefer_proxy or (src_proxy_scale >= 2)
+                data = self.cache.get_source_frame(source.id, src_frame, prefer_proxy=use_proxy)
                 is_proxy = self.cache.is_source_frame_proxy(source.id, src_frame) if data is not None else False
                 if data is None:
                     reader = self._get_reader_for_source(source)
                     if reader:
-                        if is_fast_transport:
-                            # Zero-block asynchronous decode: never block Qt GUI thread during scrub or high-speed shuttle
+                        if is_fast_transport or is_playing_now:
+                            # Zero-block asynchronous decode: never block Qt GUI thread during playback or scrub
                             if hasattr(self, "reader_engine") and self.reader_engine:
                                 self.reader_engine.request_immediate_frame(
-                                    source.id, src_frame, frame, reader=reader, downsample=True, callback=self._on_immediate_frame_ready
+                                    source.id, src_frame, frame, reader=reader, downsample=use_proxy, callback=self._on_immediate_frame_ready
                                 )
                         elif sync_read_allowed:
                             data = self._normalize_frame_data(reader.read_frame(src_frame))
@@ -2158,10 +2223,11 @@ class MainWindow(QMainWindow):
             if data is not None:
                 self._update_pinned_frame(source.id if source else None, src_frame if source else frame)
                 seq_w, seq_h = viewable.get_format(self.session_graph.sources)
-                disp_data = conform_frame_to_format(data, seq_w, seq_h)
-                self.viewport.set_primary_frame(frame, disp_data, logical_size=(seq_w, seq_h), is_proxy=is_proxy)
-                self._update_resolution_status(f"{seq_w}x{seq_h}" + (" (Proxy)" if is_proxy else ""))
-                self._update_hud_scopes(disp_data)
+                disp_w = source.width if (source and source.width > 0) else seq_w
+                disp_h = source.height if (source and source.height > 0) else seq_h
+                self.viewport.set_primary_frame(frame, data, logical_size=(disp_w, disp_h), is_proxy=is_proxy)
+                self._update_resolution_status(f"{disp_w}x{disp_h}" + (" (Proxy)" if is_proxy else ""))
+                self._update_hud_scopes(data)
             elif source is None:
                 self.viewport.set_primary_frame(frame, None)
 
@@ -2169,26 +2235,24 @@ class MainWindow(QMainWindow):
             disp_is_proxy = False
             is_switch_layer_b = (viewable.compare_mode == "switch" and viewable.current_layer_index == viewable.index_b)
             if is_switch_layer_b:
-                # Solo Layer B display (toggled with Z) - strictly guaranteed full RGBA
+                # Solo Layer B display (toggled with Z) - preserve Layer B's own native aspect ratio
                 layer_b = viewable.get_layer_b(self.session_graph.sources)
                 data_b = None
                 is_proxy_b = False
                 if layer_b:
                     self.cache.set_active_source(layer_b.id)
-                    data_b = self.cache.get_source_frame(layer_b.id, frame)
+                    use_proxy_b = prefer_proxy or (
+                        hasattr(self.cache, "get_source_proxy_scale") and self.cache.get_source_proxy_scale(layer_b.id) >= 2
+                    )
+                    data_b = self.cache.get_source_frame(layer_b.id, frame, prefer_proxy=use_proxy_b)
                     is_proxy_b = self.cache.is_source_frame_proxy(layer_b.id, frame) if data_b is not None else False
                     if data_b is None:
                         reader_b = self._get_reader_for_source(layer_b)
                         if reader_b:
-                            if is_fast_transport:
-                                data_b = read_adaptive_frame(reader_b, frame, normalize_fn=self._normalize_frame_data)
-                                if data_b is not None:
-                                    is_proxy_b = True
-                                    if self.cache.mode != CacheMode.OFF:
-                                        self.cache.put_source_frame(layer_b.id, frame, data_b, is_proxy=True)
-                                elif hasattr(self, "reader_engine") and self.reader_engine:
+                            if is_fast_transport or is_playing_now:
+                                if hasattr(self, "reader_engine") and self.reader_engine:
                                     self.reader_engine.request_immediate_frame(
-                                        layer_b.id, frame, frame, reader=reader_b, downsample=True, callback=self._on_immediate_frame_ready
+                                        layer_b.id, frame, frame, reader=reader_b, downsample=use_proxy_b, callback=self._on_immediate_frame_ready
                                     )
                             elif sync_read_allowed:
                                 data_b = self._normalize_frame_data(reader_b.read_frame(frame))
@@ -2204,11 +2268,11 @@ class MainWindow(QMainWindow):
                 self.viewport.set_reference_frame(None)
                 if data_b is not None:
                     self._update_pinned_frame(layer_b.id if layer_b else None, frame)
-                    stk_w, stk_h = viewable.get_format(self.session_graph.sources)
-                    disp_b = conform_frame_to_format(data_b, stk_w, stk_h)
-                    self.viewport.set_primary_frame(frame, disp_b, logical_size=(stk_w, stk_h), is_proxy=is_proxy_b)
-                    self._update_resolution_status(f"{stk_w}x{stk_h}" + (" (Proxy)" if is_proxy_b else ""))
-                    self._update_hud_scopes(disp_b)
+                    bw = layer_b.width if (layer_b and layer_b.width > 0) else data_b.shape[1]
+                    bh = layer_b.height if (layer_b and layer_b.height > 0) else data_b.shape[0]
+                    self.viewport.set_primary_frame(frame, data_b, logical_size=(bw, bh), is_proxy=is_proxy_b)
+                    self._update_resolution_status(f"{bw}x{bh}" + (" (Proxy)" if is_proxy_b else ""))
+                    self._update_hud_scopes(data_b)
                 elif layer_b is None:
                     self.viewport.set_primary_frame(frame, None)
                 disp_data = data_b
@@ -2221,20 +2285,18 @@ class MainWindow(QMainWindow):
                 is_proxy_a = False
                 if layer_a:
                     self.cache.set_active_source(layer_a.id)
-                    data_a = self.cache.get_source_frame(layer_a.id, frame)
+                    use_proxy_a = prefer_proxy or (
+                        hasattr(self.cache, "get_source_proxy_scale") and self.cache.get_source_proxy_scale(layer_a.id) >= 2
+                    )
+                    data_a = self.cache.get_source_frame(layer_a.id, frame, prefer_proxy=use_proxy_a)
                     is_proxy_a = self.cache.is_source_frame_proxy(layer_a.id, frame) if data_a is not None else False
                     if data_a is None:
                         reader_a = self._get_reader_for_source(layer_a)
                         if reader_a:
-                            if is_fast_transport:
-                                data_a = read_adaptive_frame(reader_a, frame, normalize_fn=self._normalize_frame_data)
-                                if data_a is not None:
-                                    is_proxy_a = True
-                                    if self.cache.mode != CacheMode.OFF:
-                                        self.cache.put_source_frame(layer_a.id, frame, data_a, is_proxy=True)
-                                elif hasattr(self, "reader_engine") and self.reader_engine:
+                            if is_fast_transport or is_playing_now:
+                                if hasattr(self, "reader_engine") and self.reader_engine:
                                     self.reader_engine.request_immediate_frame(
-                                        layer_a.id, frame, frame, reader=reader_a, downsample=True, callback=self._on_immediate_frame_ready
+                                        layer_a.id, frame, frame, reader=reader_a, downsample=use_proxy_a, callback=self._on_immediate_frame_ready
                                     )
                             elif sync_read_allowed:
                                 data_a = self._normalize_frame_data(reader_a.read_frame(frame))
@@ -2246,23 +2308,25 @@ class MainWindow(QMainWindow):
                                 )
                 disp_is_proxy = is_proxy_a
                 if layer_b:
-                    data_b = self.cache.get_source_frame(layer_b.id, frame)
+                    use_proxy_b = prefer_proxy or (
+                        hasattr(self.cache, "get_source_proxy_scale") and self.cache.get_source_proxy_scale(layer_b.id) >= 2
+                    )
+                    data_b = self.cache.get_source_frame(layer_b.id, frame, prefer_proxy=use_proxy_b)
                     if data_b is None:
                         reader_b = self._get_reader_for_source(layer_b)
                         if reader_b:
-                            if is_fast_transport:
-                                data_b = read_adaptive_frame(reader_b, frame, normalize_fn=self._normalize_frame_data)
-                                if data_b is not None and self.cache.mode != CacheMode.OFF:
-                                    self.cache.put_source_frame(layer_b.id, frame, data_b, is_proxy=True)
-                        reader_b = self._get_reader_for_source(layer_b)
-                        if reader_b:
-                            if sync_read_allowed:
+                            if is_fast_transport or is_playing_now:
+                                if hasattr(self, "reader_engine") and self.reader_engine:
+                                    self.reader_engine.request_immediate_frame(
+                                        layer_b.id, frame, frame, reader=reader_b, downsample=use_proxy_b, callback=self._on_immediate_frame_ready
+                                    )
+                            elif sync_read_allowed:
                                 data_b = self._normalize_frame_data(reader_b.read_frame(frame))
                                 if data_b is not None:
                                     self.cache.put_source_frame(layer_b.id, frame, data_b, is_proxy=False, force=True)
                             elif hasattr(self, "reader_engine") and self.reader_engine:
                                 self.reader_engine.request_immediate_frame(
-                                    layer_b.id, frame, frame, reader=reader_b, callback=self._on_immediate_frame_ready
+                                    layer_b.id, frame, frame, reader=reader_b, downsample=False, callback=self._on_immediate_frame_ready
                                 )
 
                 mode_map = {
@@ -2282,23 +2346,28 @@ class MainWindow(QMainWindow):
                 self.viewport.comparison_state.stack_mix = getattr(viewable, "stack_mix", 1.0)
                 self.viewport.comparison_state.channels_a = getattr(viewable, "channels_a", (True, True, True, True))
                 stk_w, stk_h = viewable.get_format(self.session_graph.sources)
+                aw = layer_a.width if (layer_a and layer_a.width > 0) else stk_w
+                ah = layer_a.height if (layer_a and layer_a.height > 0) else stk_h
                 if data_a is not None:
                     self._update_pinned_frame(layer_a.id if layer_a else None, frame)
-                    disp_a = conform_frame_to_format(data_a, stk_w, stk_h)
-                    self.viewport.set_primary_frame(frame, disp_a, logical_size=(stk_w, stk_h), is_proxy=is_proxy_a)
+                    self.viewport.set_primary_frame(frame, data_a, logical_size=(aw, ah), is_proxy=is_proxy_a)
                 elif layer_a is None:
                     self.viewport.set_primary_frame(frame, None)
 
                 if data_b is not None:
-                    disp_b = conform_frame_to_format(data_b, stk_w, stk_h)
-                    self.viewport.set_reference_frame(disp_b)
+                    bw = layer_b.width if (layer_b and layer_b.width > 0) else data_b.shape[1]
+                    bh = layer_b.height if (layer_b and layer_b.height > 0) else data_b.shape[0]
+                    self.viewport.set_reference_frame(data_b, logical_size=(bw, bh))
                 elif layer_b is None:
                     self.viewport.set_reference_frame(None)
                 disp_data = data_a
 
             if disp_data is not None and hasattr(disp_data, "shape") and len(disp_data.shape) >= 2:
-                stk_w, stk_h = viewable.get_format(self.session_graph.sources)
-                self._update_resolution_status(f"{stk_w}x{stk_h}" + (" (Proxy)" if disp_is_proxy else ""))
+                if is_switch_layer_b and layer_b and layer_b.width > 0:
+                    dw, dh = layer_b.width, layer_b.height
+                else:
+                    dw, dh = viewable.get_format(self.session_graph.sources)
+                self._update_resolution_status(f"{dw}x{dh}" + (" (Proxy)" if disp_is_proxy else ""))
             if disp_data is not None:
                 self._update_hud_scopes(disp_data)
 
@@ -2373,7 +2442,7 @@ class MainWindow(QMainWindow):
                 data = self.cache.get_frame(frame)
                 is_proxy = self.cache.is_frame_proxy(frame) if data is not None else False
                 if data is None and self.reader is not None:
-                    if is_fast_transport:
+                    if is_fast_transport or is_playing_now:
                         data = read_adaptive_frame(self.reader, frame, normalize_fn=self._normalize_frame_data)
                         if data is not None:
                             is_proxy = True
@@ -2385,7 +2454,7 @@ class MainWindow(QMainWindow):
                             )
                     elif sync_read_allowed:
                         data = self._normalize_frame_data(self.reader.read_frame(frame))
-                        if data is not None:
+                        if data is not None and self.cache.mode != CacheMode.OFF:
                             self.cache.put_frame(frame, data, is_proxy=False, force=True)
                     elif hasattr(self, "reader_engine") and self.reader_engine:
                         self.reader_engine.request_immediate_frame(
@@ -2404,7 +2473,7 @@ class MainWindow(QMainWindow):
 
                 if hasattr(data, "shape") and native_w > 0 and data.shape[1] < native_w:
                     is_proxy = True
-                logical_size = (native_w, native_h) if is_proxy and native_w > 0 else None
+                logical_size = (native_w, native_h) if native_w > 0 and native_h > 0 else None
                 self.viewport.set_primary_frame(frame, data, logical_size=logical_size, is_proxy=is_proxy)
                 if hasattr(data, "shape") and len(data.shape) >= 2:
                     if is_proxy:
@@ -5553,8 +5622,90 @@ class MainWindow(QMainWindow):
         dlg.tabs.setCurrentIndex(1)
         dlg.exec()
 
+    def _start_background_update_check(self) -> None:
+        """Check for new releases in a background thread when enabled in preferences."""
+        prefs = getattr(self, "pref_mgr", None)
+        p = prefs.prefs if prefs else None
+        if p is None or not getattr(p, "auto_check_updates", True):
+            return
+
+        channel = getattr(p, "update_channel", "github") or "github"
+        custom_url = getattr(p, "update_custom_url", "").strip() if channel == "studio" else None
+
+        def _worker():
+            try:
+                from openreview.packages.updater import SoftwareUpdater
+                info = SoftwareUpdater().check_for_updates(channel=channel, custom_url=custom_url or None)
+                self._update_check_finished.emit(info)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="openreview_update_check", daemon=True).start()
+
+    def _on_background_update_checked(self, info) -> None:
+        """Handle background update check result on the Qt GUI thread."""
+        if info is None or getattr(info, "error_message", "") or not getattr(info, "is_update_available", False):
+            return
+
+        self._latest_update_info = info
+        if hasattr(self, "_update_notify_btn"):
+            self._update_notify_btn.setText(f"Update Available: v{info.latest_version}")
+            self._update_notify_btn.setToolTip(
+                f"{info.release_title}\nClick to view release notes or install."
+            )
+            self._update_notify_btn.show()
+
+        if hasattr(self, "viewport") and hasattr(self.viewport, "show_toast"):
+            self.viewport.show_toast(
+                f"OpenReview v{info.latest_version} available — click 'Update Available' in status bar",
+                5000,
+            )
+        self.statusBar().showMessage(
+            f"New release available: OpenReview v{info.latest_version}", 6000
+        )
+
+        p = self.pref_mgr.prefs if hasattr(self, "pref_mgr") else None
+        if p is not None and getattr(p, "auto_install_updates", False):
+            def _dl_worker():
+                try:
+                    from openreview.packages.updater import download_and_stage_update
+                    ok, path_or_err, is_frozen = download_and_stage_update(info)
+                    self._update_stage_finished.emit(ok, path_or_err, is_frozen, info.latest_version)
+                except Exception as exc:
+                    self._update_stage_finished.emit(False, str(exc), False, info.latest_version)
+
+            threading.Thread(target=_dl_worker, name="openreview_update_dl", daemon=True).start()
+
+    def _on_background_update_staged(self, ok: bool, path_or_err: str, is_frozen_script: bool, version: str) -> None:
+        if not ok:
+            if hasattr(self, "_update_notify_btn"):
+                self._update_notify_btn.setToolTip(f"Auto-update download failed: {path_or_err}")
+            return
+
+        if is_frozen_script:
+            self._staged_update_script = path_or_err
+            if hasattr(self, "_update_notify_btn"):
+                self._update_notify_btn.setText(f"Update Ready (v{version}) — Installs on Exit")
+                self._update_notify_btn.setToolTip(
+                    f"OpenReview v{version} is staged and will install automatically when you close OpenReview."
+                )
+        else:
+            self._staged_update_file = path_or_err
+            if hasattr(self, "_update_notify_btn"):
+                self._update_notify_btn.setText(f"Update Downloaded (v{version}) — Click to Open")
+                self._update_notify_btn.setToolTip(f"Downloaded to: {path_or_err}")
+
+    def _on_update_notification_clicked(self) -> None:
+        if getattr(self, "_staged_update_file", None) and os.path.exists(self._staged_update_file):
+            from PySide6.QtGui import QDesktopServices
+            from PySide6.QtCore import QUrl
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._staged_update_file))
+            return
+        self._on_open_package_manager_updates()
+
     def _on_preferences_changed(self, prefs: UserPreferences) -> None:
         if getattr(prefs, "auto_ram_budget", True):
+            self.cache.set_auto_ram_pct(getattr(prefs, "auto_ram_pct", 75))
             self.cache.set_auto_memory_budget(True)
             if hasattr(self, "auto_budget_action"):
                 self.auto_budget_action.setChecked(True)
@@ -5569,6 +5720,8 @@ class MainWindow(QMainWindow):
             self._on_set_cache_mode(CacheMode(new_default))
         buf_size = getattr(prefs, "prefetch_buffer_size", 48)
         behind_pct = getattr(prefs, "lookahead_behind_pct", 20.0)
+        if hasattr(self, "clock"):
+            self.clock.set_play_all_frames(getattr(prefs, "play_all_frames", False))
         self.cache.set_prefetch_range(
             lookahead=buf_size,
             lookbehind=int(buf_size * (behind_pct / 100.0)),
@@ -7888,6 +8041,19 @@ class MainWindow(QMainWindow):
                     app.removeEventFilter(self.shortcut_mgr)
                 except Exception:
                     pass
+        if getattr(self, "_staged_update_script", None) and os.path.exists(self._staged_update_script):
+            try:
+                import subprocess
+                if sys.platform == "win32":
+                    subprocess.Popen(
+                        ["cmd.exe", "/c", self._staged_update_script],
+                        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
+                        close_fds=True,
+                    )
+                else:
+                    subprocess.Popen(["sh", self._staged_update_script], start_new_session=True, close_fds=True)
+            except Exception:
+                pass
         super().closeEvent(event)
 
     def contextMenuEvent(self, event) -> None:

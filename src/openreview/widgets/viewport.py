@@ -274,12 +274,13 @@ class ViewportCanvas(QOpenGLWidget):
         # Playback Engine & GPU PBO State
         self.playback_engine: PlaybackEngineMode = PlaybackEngineMode.OPENGL_CORE
         self.vsync_enabled: bool = False
-        self._pbo_a: list[Optional[QOpenGLBuffer]] = [None, None]
-        self._pbo_b: list[Optional[QOpenGLBuffer]] = [None, None]
+        self._pbo_a: list[Optional[QOpenGLBuffer]] = [None, None, None]
+        self._pbo_b: list[Optional[QOpenGLBuffer]] = [None, None, None]
         self._pbo_a_index: int = 0
         self._pbo_b_index: int = 0
         self._pbo_a_nbytes: int = 0
         self._pbo_b_nbytes: int = 0
+        self._ref_logical_size: Optional[Tuple[int, int]] = None
 
         # OpenGL Objects
         self._shader_program: Optional[QOpenGLShaderProgram] = None
@@ -587,6 +588,25 @@ class ViewportCanvas(QOpenGLWidget):
             self._set_uniform("uWipeAngle", float(angle_rad))
             img_aspect = (float(self._img_width) * float(self.pixel_aspect_ratio)) / max(1.0, float(self._img_height))
             self._set_uniform("uAspect", float(img_aspect))
+            fit_sx, fit_sy = 1.0, 1.0
+            if has_b:
+                ref_ls = getattr(self, "_ref_logical_size", None)
+                if ref_ls is not None and ref_ls[0] > 0 and ref_ls[1] > 0:
+                    bw, bh = float(ref_ls[0]), float(ref_ls[1])
+                elif self._image_b is not None and hasattr(self._image_b, "shape") and len(self._image_b.shape) >= 2:
+                    bw, bh = float(self._image_b.shape[1]), float(self._image_b.shape[0])
+                elif self._texture_b is not None:
+                    bw, bh = float(self._texture_b.width()), float(self._texture_b.height())
+                else:
+                    bw, bh = 0.0, 0.0
+                if bw > 0.0 and bh > 0.0:
+                    ref_aspect = (bw * float(self.pixel_aspect_ratio)) / bh
+                    if abs(ref_aspect - img_aspect) > 1e-4:
+                        if ref_aspect > img_aspect:
+                            fit_sy = ref_aspect / max(1e-4, img_aspect)
+                        else:
+                            fit_sx = img_aspect / max(1e-4, ref_aspect)
+            self._shader_program.setUniformValue("uLayerBFitScale", float(fit_sx), float(fit_sy))
             self._set_uniform("uDiffBoost", float(self.comparison_state.diff_boost))
             self._set_uniform("uStackMix", float(getattr(self.comparison_state, "stack_mix", 1.0)))
             show_wipe_line = bool(getattr(self.comparison_state, "wipe_show_line", True))
@@ -1241,21 +1261,22 @@ class ViewportCanvas(QOpenGLWidget):
         pbo = None
         try:
             pbos = getattr(self, "_pbo_b" if is_layer_b else "_pbo_a", None)
-            if pbos is None:
-                pbos = [None, None]
+            if pbos is None or len(pbos) < 3:
+                pbos = [None, None, None]
                 if is_layer_b:
                     self._pbo_b = pbos
                 else:
                     self._pbo_a = pbos
 
-            curr_idx = getattr(self, "_pbo_b_index" if is_layer_b else "_pbo_a_index", 0)
+            pbo_count = len(pbos)
+            curr_idx = getattr(self, "_pbo_b_index" if is_layer_b else "_pbo_a_index", 0) % pbo_count
             nbytes = arr.nbytes
             nbytes_attr = "_pbo_b_nbytes" if is_layer_b else "_pbo_a_nbytes"
             curr_nbytes = getattr(self, nbytes_attr, 0)
 
-            # Reallocate or create PBOs only if uninitialized or byte count changed
-            if pbos[0] is None or pbos[1] is None or curr_nbytes != nbytes:
-                for i in range(2):
+            # Reallocate or create 3-deep PBO ring only if uninitialized or byte count changed
+            if any(p is None for p in pbos) or curr_nbytes != nbytes:
+                for i in range(pbo_count):
                     if pbos[i] is not None:
                         try:
                             pbos[i].destroy()
@@ -1272,7 +1293,7 @@ class ViewportCanvas(QOpenGLWidget):
                         pbos[i] = None
                 setattr(self, nbytes_attr, nbytes)
 
-            next_idx = 1 - curr_idx
+            next_idx = (curr_idx + 1) % pbo_count
             pbo = pbos[curr_idx]
 
             if pbo is not None and pbo.isCreated():
@@ -1621,10 +1642,19 @@ class ViewportCanvas(QOpenGLWidget):
         self.reset_transforms()
         self.update()
 
-    def set_reference_frame(self, image_data: Optional[np.ndarray]) -> None:
+    def set_reference_frame(
+        self,
+        image_data: Optional[np.ndarray],
+        logical_size: Optional[Tuple[int, int]] = None,
+    ) -> None:
         if isinstance(image_data, (tuple, list)):
             image_data = next((x for x in image_data if isinstance(x, np.ndarray)), None)
         self._image_b = image_data
+        self._ref_logical_size = (
+            (int(logical_size[0]), int(logical_size[1]))
+            if (logical_size is not None and logical_size[0] > 0 and logical_size[1] > 0)
+            else None
+        )
         self._pending_upload_b = True if image_data is not None else False
         if image_data is None and self._texture_b is not None:
             self._texture_b.destroy()
@@ -1642,7 +1672,7 @@ class ViewportCanvas(QOpenGLWidget):
         Set secondary (Image B / reference) frame for comparison, A/B wipe, split,
         and difference modes, matching set_primary_frame conventions.
         """
-        self.set_reference_frame(image_data)
+        self.set_reference_frame(image_data, logical_size=logical_size)
 
     def set_matte_frame(self, image_data: Optional[np.ndarray]) -> None:
         self._image_matte = image_data

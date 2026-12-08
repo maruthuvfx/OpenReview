@@ -167,3 +167,24 @@ def test_cache_clear_all_but_frame():
     assert cache.has_frame(1002)
     assert not cache.has_frame(1003)
 
+
+def test_auto_ram_70_80_pct_of_installed_ram(monkeypatch):
+    from openreview.core import cache as cache_mod
+
+    # Simulate 64 GB installed, 56 GB free
+    monkeypatch.setattr(cache_mod, "get_system_ram_stats_mb", lambda: (65536.0, 57344.0))
+    mb_75 = cache_mod.compute_dynamic_ram_budget_mb(0, reserve_ratio=0.75)
+    mb_80 = cache_mod.compute_dynamic_ram_budget_mb(0, reserve_ratio=0.80)
+    assert 48000.0 <= mb_75 <= 50000.0
+    assert 52000.0 <= mb_80 <= 53000.0
+
+    # Simulate heavy external app usage (only 12 GB free out of 64 GB -> clamps below OS headroom)
+    monkeypatch.setattr(cache_mod, "get_system_ram_stats_mb", lambda: (65536.0, 12288.0))
+    mb_clamped = cache_mod.compute_dynamic_ram_budget_mb(0, reserve_ratio=0.75)
+    assert mb_clamped <= 10240.0
+
+    rc = RingBufferCache(auto_memory_budget=True, auto_ram_pct=70)
+    assert rc.max_memory_mb <= 10240.0
+    rc.set_auto_ram_pct(80)
+    assert rc._auto_ram_pct == 80
+

@@ -62,13 +62,30 @@ impl PrefetchScheduler {
                             continue;
                         }
 
-                        // Check if already in cache
-                        if task.proxy_scale >= 2 {
+                        // Resolve effective uniform scale for this source (source-level override takes precedence)
+                        let src_scale = cache_ref.get_source_proxy_scale(&task.source_id);
+                        let effective_scale = if src_scale >= 2 {
+                            src_scale
+                        } else if task.proxy_scale >= 2 {
+                            task.proxy_scale
+                        } else {
+                            1
+                        };
+
+                        if effective_scale >= 2 {
                             if cache_ref.get_proxy_frame(&task.source_id, &task.layer, task.frame).is_some() {
                                 continue;
                             }
-                        } else if cache_ref.get_frame(&task.source_id, &task.layer, task.frame).is_some() {
-                            continue;
+                        } else {
+                            if cache_ref.has_ram_frame(&task.source_id, &task.layer, task.frame) {
+                                continue;
+                            }
+                            // Fast Tier-2 NVMe/LZ4 disk-to-RAM promotion without re-decoding source EXR
+                            if cache_ref.has_disk_frame(&task.source_id, &task.layer, task.frame) {
+                                if cache_ref.promote_from_disk(&task.source_id, &task.layer, task.frame).is_some() {
+                                    continue;
+                                }
+                            }
                         }
 
                         let ext = task
@@ -95,14 +112,18 @@ impl PrefetchScheduler {
                         }
 
                         if let Some(frame) = frame_opt {
-                            let scale = if task.proxy_scale >= 2 { task.proxy_scale } else { 2 };
-                            if let Ok(proxy_frame) = frame.downsample(scale) {
-                                cache_ref.put_proxy_frame(&task.source_id, &task.layer, task.frame, Arc::new(proxy_frame));
-                            }
-                            // Store full frame in RAM if there is comfortable headroom (under 75% limit)
-                            let max_bytes = cache_ref.get_ram_limit_bytes();
-                            let cur_bytes = cache_ref.get_used_ram_bytes();
-                            if cur_bytes < (max_bytes * 3) / 4 {
+                            if effective_scale >= 2 {
+                                if let Ok(proxy_frame) = frame.downsample(effective_scale) {
+                                    cache_ref.put_proxy_frame(
+                                        &task.source_id,
+                                        &task.layer,
+                                        task.frame,
+                                        effective_scale,
+                                        Arc::new(proxy_frame),
+                                    );
+                                }
+                            } else {
+                                // Full-res mode: store full frame in RAM ring (evicted frames spill async to LZ4 disk)
                                 cache_ref.put_frame(&task.source_id, &task.layer, task.frame, Arc::new(frame));
                             }
                         }

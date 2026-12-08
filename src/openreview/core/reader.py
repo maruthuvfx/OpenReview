@@ -5,6 +5,7 @@ Provides synthetic high-dynamic-range test frame generation and disk media loadi
 from __future__ import annotations
 
 import os
+import sys
 import math
 import time
 from typing import Optional, Callable, Any
@@ -369,6 +370,7 @@ class PrefetchTask(QRunnable):
         source_id: str = "",
         generation: int = 0,
         is_cancelled_fn=None,
+        proxy_scale: int = 1,
     ):
         super().__init__()
         self.reader = reader
@@ -378,6 +380,7 @@ class PrefetchTask(QRunnable):
         self.source_id = source_id
         self.generation = generation
         self.is_cancelled_fn = is_cancelled_fn
+        self.proxy_scale = max(1, int(proxy_scale))
         self.signals = TaskSignals()
 
     def run(self) -> None:
@@ -395,14 +398,18 @@ class PrefetchTask(QRunnable):
                     self._finish(False)
                     return
 
+                is_proxy = self.proxy_scale >= 2
+                if is_proxy and isinstance(raw, np.ndarray) and raw.ndim >= 2:
+                    raw = np.ascontiguousarray(raw[::self.proxy_scale, ::self.proxy_scale])
+
                 data = ensure_c_contiguous_rgba(raw)
 
                 # Store directly into thread-safe cache from background thread
                 if self.cache is not None:
                     if self.source_id:
-                        self.cache.put_source_frame(self.source_id, self.source_frame, data)
+                        self.cache.put_source_frame(self.source_id, self.source_frame, data, is_proxy=is_proxy)
                     else:
-                        self.cache.put_frame(self.timeline_frame, data)
+                        self.cache.put_frame(self.timeline_frame, data, is_proxy=is_proxy)
 
                 self._finish(True)
                 return
@@ -769,15 +776,17 @@ class ReaderEngine(QObject):
             return  # Cache is OFF or empty target window
 
         # Quick exit if all frames in the target window are already cached
-        prefer_proxy_cache = True
+        enable_proxy_cfg = True
         try:
             from openreview.core.preferences import PreferencesManager
-            prefer_proxy_cache = getattr(PreferencesManager.instance().prefs, "enable_proxy_caching", True)
+            enable_proxy_cfg = getattr(PreferencesManager.instance().prefs, "enable_proxy_caching", True)
         except Exception:
             pass
 
+        active_sid = getattr(self.cache, "_active_source_id", None) or ""
+        active_proxy_scale = self.cache.get_source_proxy_scale(active_sid) if hasattr(self.cache, "get_source_proxy_scale") else 1
         if hasattr(self.cache, "get_cached_frames"):
-            cached_set = self.cache.get_cached_frames(allow_proxy=prefer_proxy_cache)
+            cached_set = self.cache.get_cached_frames(allow_proxy=(active_proxy_scale >= 2))
             if all(f in cached_set for f in range(window_start, window_end + 1)):
                 return
 
@@ -812,12 +821,23 @@ class ReaderEngine(QObject):
                 sid_str = src_id or ""
                 cache_key = (sid_str, src_frame)
 
-                # Check if already cached (respecting proxy mode)
+                # Resolve uniform proxy scale for this source (auto-proxy for 8K+ if RAM budget insufficient)
+                src_proxy_scale = self.cache.get_source_proxy_scale(sid_str) if hasattr(self.cache, "get_source_proxy_scale") else 1
+                if src_proxy_scale <= 1 and enable_proxy_cfg and hasattr(self.cache, "should_use_auto_proxy"):
+                    rw = getattr(rdr, "width", 0)
+                    rh = getattr(rdr, "height", 0)
+                    auto_scale = self.cache.should_use_auto_proxy(sid_str, rw, rh)
+                    if auto_scale >= 2:
+                        self.cache.set_source_proxy_scale(sid_str, auto_scale)
+                        src_proxy_scale = auto_scale
+
+                # Check if already cached (strictly matching uniform proxy/full mode)
+                allow_proxy_hit = (src_proxy_scale >= 2)
                 if sid_str:
-                    if self.cache.has_source_frame(sid_str, src_frame, allow_proxy=prefer_proxy_cache):
+                    if self.cache.has_source_frame(sid_str, src_frame, allow_proxy=allow_proxy_hit):
                         continue
                 else:
-                    if self.cache.has_frame(src_frame, allow_proxy=prefer_proxy_cache):
+                    if self.cache.has_frame(src_frame, allow_proxy=allow_proxy_hit):
                         continue
 
                 if cache_key in self._pending_keys:
@@ -868,6 +888,7 @@ class ReaderEngine(QObject):
                     source_id=sid_str,
                     generation=curr_gen,
                     is_cancelled_fn=lambda g=curr_gen, tok=token: g < self._generation or tok.is_cancelled(),
+                    proxy_scale=src_proxy_scale,
                 )
                 task.signals.loaded.connect(self._on_frame_loaded)
                 self.thread_pool.start(task, priority=prio)
@@ -876,9 +897,10 @@ class ReaderEngine(QObject):
             try:
                 from openreview.core.preferences import PreferencesManager
                 prefs = PreferencesManager.instance().prefs
-                proxy_scale = 0
-                if getattr(prefs, "enable_proxy_caching", True):
-                    proxy_scale = int(getattr(prefs, "proxy_resolution_scale", 2))
+                proxy_scale = active_proxy_scale if active_proxy_scale >= 2 else 1
+                if proxy_scale <= 1 and getattr(prefs, "enable_proxy_caching", True):
+                    # Only use proxy_scale >= 2 if uniform source proxy is active
+                    proxy_scale = 1
                 self._rust_engine.prefetch_batch(rust_items, proxy_scale)
                 if hasattr(self, "_rust_notify_timer") and not self._rust_notify_timer.isActive():
                     self._rust_notify_timer.start()

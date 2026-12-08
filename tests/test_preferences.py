@@ -13,7 +13,7 @@ def test_user_preferences_defaults():
     assert prefs.start_fullscreen is False
     assert prefs.canvas_scrub_enabled is True
     assert prefs.auto_retime_mismatched_fps is True
-    assert prefs.play_all_frames is True
+    assert prefs.play_all_frames is False
     assert prefs.default_cache_mode == "play_ahead"
     assert prefs.lookahead_cache_gb == 4.0
     assert prefs.region_cache_gb == 4.0

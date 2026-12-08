@@ -991,6 +991,19 @@ class TimelineWidget(QFrame):
         self.btn_loop.clicked.connect(self.clock.cycle_loop_mode)
         transport_row.addWidget(self.btn_loop)
 
+        # Playback Timing Toggle Pill (RT = Realtime, ALL = Play Every Frame)
+        self.btn_play_timing = QPushButton(self)
+        self.btn_play_timing.setObjectName("playTimingBtn")
+        self.btn_play_timing.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_play_timing.setFixedHeight(22)
+        self.btn_play_timing.clicked.connect(
+            lambda: self.clock.set_play_all_frames(not self.clock.play_all_frames)
+        )
+        transport_row.addWidget(self.btn_play_timing)
+        self._on_play_all_frames_changed(self.clock.play_all_frames)
+        if hasattr(self.clock, "play_all_frames_changed"):
+            self.clock.play_all_frames_changed.connect(self._on_play_all_frames_changed)
+
         # Magnified Timeline Scrub Button (Shift+T) next to playback controls
         self.btn_magnifier = QPushButton(self)
         self.btn_magnifier.setIcon(get_svg_icon("magnifier", color_normal="#cccccc", color_active="#e5a823", size=14))
@@ -1381,6 +1394,26 @@ class TimelineWidget(QFrame):
         elif mode == "once":
             self.btn_loop.setIcon(get_svg_icon("loop_once", color_normal="#cccccc", color_active="#e5a823", size=14))
             self.btn_loop.setToolTip("Loop Mode: Play Once (Stop at Out)")
+
+    def _on_play_all_frames_changed(self, play_all: bool) -> None:
+        if not hasattr(self, "btn_play_timing"):
+            return
+        if play_all:
+            self.btn_play_timing.setText("ALL")
+            self.btn_play_timing.setToolTip("Playback Timing: Play Every Frame (No Skips) — Click for Realtime")
+            self.btn_play_timing.setStyleSheet(
+                "QPushButton#playTimingBtn { background-color: #2b3a4a; color: #7cc4ff; border: 1px solid #4a80b0; "
+                "border-radius: 3px; padding: 0 7px; font-weight: bold; font-size: 10px; }"
+                "QPushButton#playTimingBtn:hover { background-color: #364a5e; }"
+            )
+        else:
+            self.btn_play_timing.setText("RT")
+            self.btn_play_timing.setToolTip("Playback Timing: Realtime (Drop Frames to Keep Sync) — Click for Play Every Frame")
+            self.btn_play_timing.setStyleSheet(
+                "QPushButton#playTimingBtn { background-color: #263a2c; color: #6ee79a; border: 1px solid #3c8c58; "
+                "border-radius: 3px; padding: 0 8px; font-weight: bold; font-size: 10px; }"
+                "QPushButton#playTimingBtn:hover { background-color: #314d39; }"
+            )
 
 
 

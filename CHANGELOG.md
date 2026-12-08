@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.0] - 2026-12-09
+
+### Added
+- **3-Tier Rust+Python Caching & 8K Proxy Engine (`cache.rs`, `scheduler.rs`, `cache.py`)**: Added bounded Tier-1 RAM + Tier-2 LZ4 NVMe Disk spillover (`set_disk_limit_mb`, `set_disk_cache_dir`, `get_ram_cached_frames`, `get_disk_cached_frames`) and scale-tagged proxy caching (`scale=2/4`) capable of sustaining 1,000+ frame 8K sequences cleanly within strict RAM budgets.
+- **Uniform Proxy Conversion & Auto-Proxy Recommendation**: Added `set_source_proxy_scale` and `should_use_auto_proxy` to seamlessly convert sources to uniform 1/2 or 1/4 proxy modes while purging mismatched full-res frames.
+- **Locked Proxy Aspect Ratio & Stack Fitting (`viewport.py`, `shader_builder.py`)**: Stored independent logical dimensions (`logical_size`, `_ref_logical_size`) on primary and reference layers so 1/2 and 1/4 proxies (including odd integer-divided CinemaScope heights) never stretch or alter viewport aspect ratio, and Layer B fits cleanly inside Layer A with aspect-preserving letterbox/pillarbox.
+- **Audio-Mastered Playback Clock & Streaming PCM Backend (`audio_engine.py`, `clock.py`, `timeline.py`)**: Added streaming PCM WAV audio backend with `PlaybackClock` audio-mastered synchronization, immediate pause stop, deleted `QIODevice` micro-scrubber recovery, and Play Every Frame / Realtime timing toggle pill on the timeline.
+- **GitHub Auto-Updater & Platform Asset Resolution (`updater.py`)**: Updated `SoftwareUpdater` to query `maruthuvfx/OpenReview` releases, automatically select OS-matching installers (`.msi`/`.zip` on Windows, `.deb` on Linux), download & stage updates, and notify users in `MainWindow` with opt-out preference support.
+- **Refreshed Overview Portal & Screenshots (`docs/html/index.html`, `README.md`)**: Updated interactive documentation portal and README with v2.2.0 architecture, fresh UI screenshots, and v2.0–v2.2 highlights.
+
+### Fixed
+- **Cache Proxy Flag Accuracy**: Prevented mixed full-res/proxy state in `RingBufferCache.is_source_frame_proxy()` when switching proxy scales.
+- **Audio Scrubber Stability**: Fixed crash/silence when `QIODevice` is deleted during rapid scrub/seek transitions.
+
+---
+
 ## [2.1.0] - 2026-11-16
 
 ### Added

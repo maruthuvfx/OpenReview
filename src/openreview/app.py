@@ -19,6 +19,10 @@ from openreview.ui.main_window import MainWindow
 
 
 def create_application() -> QApplication:
+    # Suppress noisy Qt Multimedia FFmpeg MFT probe logs on Windows unless explicitly requested
+    if not os.environ.get("OPENREVIEW_DEBUG_FFMPEG"):
+        os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.ffmpeg*=false")
+
     # Set Windows Process AppUserModelID for taskbar icon association
     if sys.platform == "win32":
         try:

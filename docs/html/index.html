@@ -11,7 +11,7 @@
   <header class="docs-header">
     <a href="index.html" class="brand">
       <span>Open<span class="accent">Review</span></span>
-      <span class="brand-meta">v1.0.1 • By Maruthu Chakravarthi</span>
+      <span class="brand-meta">v2.2.0 • By Maruthu Chakravarthi</span>
     </a>
     <ul class="nav-links">
       <li><a href="index.html" class="active">Application &amp; Architecture</a></li>
@@ -55,6 +55,7 @@
         <li><a href="#audio-system">5. Audio System &amp; Sync</a></li>
         <li><a href="#dailies-sync">6. Multi-User Remote Dailies Sync</a></li>
         <li><a href="#preferences-storage">7. Preferences &amp; Storage Schema</a></li>
+        <li><a href="#whats-new-v2">8. v2.0–v2.2 Studio Highlights</a></li>
       </ul>
     </aside>
 
@@ -66,7 +67,7 @@
       </div>
       <h1>OpenReview Application &amp; System Architecture Guide</h1>
       <p>
-        <strong>OpenReview</strong> (authored by <strong>Maruthu Chakravarthi</strong>) is a studio-grade visual effects (VFX) sequence playback, high-dynamic-range (HDR) color inspection, multi-source compositing comparison, and collaborative dailies review workstation application. Designed with a high-contrast 3DEqualizer / Foundry Nuke / Autodesk RV aesthetic, OpenReview combines a non-blocking multi-threaded C++/Python media engine with an OpenGL 3.3+ Core Profile GLSL fragment shader pipeline and OpenColorIO (OCIO) v2 color science.
+        <strong>OpenReview v2.2.0</strong> (authored by <strong>Maruthu Chakravarthi</strong>) is a studio-grade visual effects (VFX) sequence playback, high-dynamic-range (HDR) color inspection, multi-track editorial conform, and collaborative dailies review workstation application. Designed with a high-contrast 3DEqualizer / Foundry Nuke / Autodesk RV aesthetic, OpenReview combines a <strong>Native Rust Acceleration Engine</strong> (<code>openreview_engine</code>) with an OpenGL 3.3+ Core Profile GLSL fragment shader pipeline, 3-tier RAM/LZ4-Disk/Proxy caching for 8K+ sequences, and OpenColorIO (OCIO) v2 color science.
       </p>
 
       <figure class="doc-figure">
@@ -76,8 +77,8 @@
 
       <div class="card-grid">
         <div class="card">
-          <h4>⚡ Hardware-Accelerated Playback</h4>
-          <p>OpenGL 3.3+ Core Profile viewport with double-buffered Asynchronous PBO (Pixel Buffer Object) DMA streaming, native <code>RGBA16F</code> / <code>RGBA32F</code> floating-point textures, and multi-threaded disk prefetching.</p>
+          <h4>⚡ Native Rust Engine &amp; 8K Cache</h4>
+          <p>Compiled Rust <code>openreview_engine</code> with Rayon zero-GIL decoding, 3-tier RAM + LZ4 NVMe Disk + Uniform Proxy caching, and double-buffered Asynchronous PBO DMA streaming for 4K/8K sequences.</p>
         </div>
         <div class="card">
           <h4>🎨 ACES &amp; OpenColorIO v2</h4>
@@ -830,11 +831,46 @@ target_ms = max(0, int(round(rel_seconds * 1000.0)))</code></pre>
         </tbody>
       </table>
 
+      <!-- ================================================================== -->
+      <!-- SECTION 8: v2.0 - v2.2 STUDIO HIGHLIGHTS -->
+      <!-- ================================================================== -->
+      <h2 id="whats-new-v2">8. v2.0–v2.2 Architecture &amp; Feature Highlights</h2>
+      <p>
+        From the v2.0.0 Native Rust Engine transition through v2.1.0 Multi-Track Editorial Timeline Mode and v2.2.0 3-Tier 8K Proxy Caching &amp; Audio-Mastered Sync, OpenReview delivers complete studio-grade review and conform workflows.
+      </p>
+
+      <div class="card-grid-2">
+        <figure class="doc-figure" style="margin:0;">
+          <img src="assets/screenshots/dialog_preferences_cache.png" alt="3-Tier Rust+Python Cache &amp; Proxy Preferences">
+          <figcaption><strong>Figure 8.1:</strong> <strong>3-Tier Rust+Python Caching &amp; 8K Proxy Engine</strong> — Configurable RAM cache budget, Tier-2 LZ4 NVMe disk spillover, and automatic/uniform proxy downscaling for 1,000+ frame 8K plates.</figcaption>
+        </figure>
+        <figure class="doc-figure" style="margin:0;">
+          <img src="assets/screenshots/viewport_stack_aspect_ratio.png" alt="Aspect-Preserved Proxy &amp; Stack Wipe">
+          <figcaption><strong>Figure 8.2:</strong> <strong>Locked Proxy Aspect Ratio &amp; Stack Fitting</strong> — Proxy scales (1/2, 1/4) preserve exact logical dimensions while Stack/Wipe layers letterbox/pillarbox cleanly without stretching.</figcaption>
+        </figure>
+        <figure class="doc-figure" style="margin:0;">
+          <img src="assets/screenshots/timeline_mode_workspace.png" alt="Multi-Track Timeline Mode Workspace">
+          <figcaption><strong>Figure 8.3:</strong> <strong>Multi-Track Timeline Mode (F10)</strong> — Full non-linear editorial timeline with unlimited video/audio tracks, EDL/XML/AAF/OTIO conform, and stackable GPU soft effects.</figcaption>
+        </figure>
+        <figure class="doc-figure" style="margin:0;">
+          <img src="assets/screenshots/hud_channel_matrix.png" alt="Multi-Channel EXR Matrix HUD">
+          <figcaption><strong>Figure 8.4:</strong> <strong>Multi-Channel EXR Matrix</strong> — Zero-GIL Rust AOV pass inspection and arbitrary channel-to-RGBA routing for 23+ channel EXR renders.</figcaption>
+        </figure>
+        <figure class="doc-figure" style="margin:0;">
+          <img src="assets/screenshots/hud_scopes_async.png" alt="Asynchronous Waveform and Vectorscope Scopes">
+          <figcaption><strong>Figure 8.5:</strong> <strong>Asynchronous Waveform &amp; Vectorscope</strong> — Off-thread phosphor-trace RGB Overlay, Parade, Luma, and Rec.709 Vectorscope monitors with zero viewport stutter.</figcaption>
+        </figure>
+        <figure class="doc-figure" style="margin:0;">
+          <img src="assets/screenshots/dialog_batch_export.png" alt="Batch Media Export Queue">
+          <figcaption><strong>Figure 8.6:</strong> <strong>Hardware-Accelerated Batch Export Queue</strong> — Multi-job delivery queue for ProRes, H.264/HEVC (NVENC/QSV/AMF), and image sequences.</figcaption>
+        </figure>
+      </div>
+
     </main>
   </div>
 
   <footer class="docs-footer">
-    <strong>OpenReview v1.0.0</strong> &bull; Authored by <strong>Maruthu Chakravarthi</strong> &bull; Professional VFX Review &amp; Playback Workstation Documentation
+    <strong>OpenReview v2.2.0</strong> &bull; Authored by <strong>Maruthu Chakravarthi</strong> &bull; Professional VFX Review &amp; Playback Workstation Documentation
   </footer>
 
 </body>
