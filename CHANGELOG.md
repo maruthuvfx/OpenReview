@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.1] - 2026-12-18
+
+### Changed
+- **Float16 Layout Compositor Fast-Path (`layout_compositor.py`)**: `composite_layout_grid()` now initializes and outputs native `float16` RGBA arrays matching `RGBA16F` GPU uploads and skips `float32` round-trip conversions when input tiles are already `float16` RGBA.
+- **Stack `'switch'` Mode GPU Upload Optimization (`main_window.py`, `viewport.py`)**: In `StackView` `'switch'` mode, OpenReview now skips fetching and uploading the hidden Layer B texture when Layer A is displayed, and supports `repaint: bool = True` on `set_reference_frame()` to eliminate redundant viewport repaints.
+
+---
+
 ## [2.3.0] - 2026-12-18
 
 ### Added

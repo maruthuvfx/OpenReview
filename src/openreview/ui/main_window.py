@@ -2257,8 +2257,10 @@ class MainWindow(QMainWindow):
             data = None
             is_proxy = False
             if source:
-                self._sync_viewport_pixel_aspect(source)
-                self.cache.set_active_source(source.id)
+                if getattr(self, "_last_seq_source_id", None) != source.id:
+                    self._last_seq_source_id = source.id
+                    self._sync_viewport_pixel_aspect(source)
+                    self.cache.set_active_source(source.id)
                 src_proxy_scale = self.cache.get_source_proxy_scale(source.id) if hasattr(self.cache, "get_source_proxy_scale") else 1
                 if src_proxy_scale <= 1 and is_playing_now and hasattr(self.cache, "should_use_auto_proxy"):
                     auto_s = self.cache.should_use_auto_proxy(source.id, source.width, source.height)
@@ -2286,7 +2288,7 @@ class MainWindow(QMainWindow):
                                 source.id, src_frame, frame, reader=reader, downsample=False, callback=self._on_immediate_frame_ready
                             )
             self.viewport.comparison_state.channels_a = (True, True, True, True)
-            self.viewport.set_reference_frame(None)
+            self.viewport.set_reference_frame(None, repaint=(data is None and source is None))
             if data is not None:
                 self._update_pinned_frame(source.id if source else None, src_frame if source else frame)
                 seq_w, seq_h = viewable.get_format(self.session_graph.sources)
@@ -2307,8 +2309,10 @@ class MainWindow(QMainWindow):
                 data_b = None
                 is_proxy_b = False
                 if layer_b:
-                    self._sync_viewport_pixel_aspect(layer_b)
-                    self.cache.set_active_source(layer_b.id)
+                    if getattr(self, "_last_stack_b_source_id", None) != layer_b.id:
+                        self._last_stack_b_source_id = layer_b.id
+                        self._sync_viewport_pixel_aspect(layer_b)
+                        self.cache.set_active_source(layer_b.id)
                     use_proxy_b = prefer_proxy or (
                         hasattr(self.cache, "get_source_proxy_scale") and self.cache.get_source_proxy_scale(layer_b.id) >= 2
                     )
@@ -2333,7 +2337,7 @@ class MainWindow(QMainWindow):
                 disp_is_proxy = is_proxy_b
                 self.viewport.comparison_state.mode = ComparisonMode.OFF
                 self.viewport.comparison_state.channels_a = (True, True, True, True)
-                self.viewport.set_reference_frame(None)
+                self.viewport.set_reference_frame(None, repaint=(data_b is None and layer_b is None))
                 if data_b is not None:
                     self._update_pinned_frame(layer_b.id if layer_b else None, frame)
                     bw = layer_b.width if (layer_b and layer_b.width > 0) else data_b.shape[1]
@@ -2352,8 +2356,10 @@ class MainWindow(QMainWindow):
                 data_b = None
                 is_proxy_a = False
                 if layer_a:
-                    self._sync_viewport_pixel_aspect(layer_a)
-                    self.cache.set_active_source(layer_a.id)
+                    if getattr(self, "_last_stack_a_source_id", None) != layer_a.id:
+                        self._last_stack_a_source_id = layer_a.id
+                        self._sync_viewport_pixel_aspect(layer_a)
+                        self.cache.set_active_source(layer_a.id)
                     use_proxy_a = prefer_proxy or (
                         hasattr(self.cache, "get_source_proxy_scale") and self.cache.get_source_proxy_scale(layer_a.id) >= 2
                     )
@@ -2376,7 +2382,8 @@ class MainWindow(QMainWindow):
                                     layer_a.id, frame, frame, reader=reader_a, downsample=False, callback=self._on_immediate_frame_ready
                                 )
                 disp_is_proxy = is_proxy_a
-                if layer_b:
+                needs_layer_b = (viewable.compare_mode != "switch")
+                if layer_b and needs_layer_b:
                     use_proxy_b = prefer_proxy or (
                         hasattr(self.cache, "get_source_proxy_scale") and self.cache.get_source_proxy_scale(layer_b.id) >= 2
                     )
@@ -2408,7 +2415,7 @@ class MainWindow(QMainWindow):
                     "add": ComparisonMode.ADD,
                 }
                 comp_mode = mode_map.get(viewable.compare_mode, ComparisonMode.OVER)
-                if layer_b is None:
+                if layer_b is None or not needs_layer_b:
                     comp_mode = ComparisonMode.OFF
 
                 self.viewport.comparison_state.mode = comp_mode
@@ -2417,18 +2424,19 @@ class MainWindow(QMainWindow):
                 stk_w, stk_h = viewable.get_format(self.session_graph.sources)
                 aw = layer_a.width if (layer_a and layer_a.width > 0) else stk_w
                 ah = layer_a.height if (layer_a and layer_a.height > 0) else stk_h
+                if data_b is not None and needs_layer_b:
+                    bw = layer_b.width if (layer_b and layer_b.width > 0) else data_b.shape[1]
+                    bh = layer_b.height if (layer_b and layer_b.height > 0) else data_b.shape[0]
+                    self.viewport.set_reference_frame(data_b, logical_size=(bw, bh), repaint=False)
+                elif layer_b is None or not needs_layer_b:
+                    if getattr(self.viewport, "_image_b", None) is not None:
+                        self.viewport.set_reference_frame(None, repaint=False)
+
                 if data_a is not None:
                     self._update_pinned_frame(layer_a.id if layer_a else None, frame)
                     self.viewport.set_primary_frame(frame, data_a, logical_size=(aw, ah), is_proxy=is_proxy_a)
                 elif layer_a is None:
                     self.viewport.set_primary_frame(frame, None)
-
-                if data_b is not None:
-                    bw = layer_b.width if (layer_b and layer_b.width > 0) else data_b.shape[1]
-                    bh = layer_b.height if (layer_b and layer_b.height > 0) else data_b.shape[0]
-                    self.viewport.set_reference_frame(data_b, logical_size=(bw, bh))
-                elif layer_b is None:
-                    self.viewport.set_reference_frame(None)
                 disp_data = data_a
 
             if disp_data is not None and hasattr(disp_data, "shape") and len(disp_data.shape) >= 2:
@@ -2441,30 +2449,39 @@ class MainWindow(QMainWindow):
                 self._update_hud_scopes(disp_data)
 
         elif isinstance(viewable, LayoutView):
-            def _fetch(src: SourceItem) -> Optional[np.ndarray]:
-                sf = viewable.resolve_tile_frame(src, frame, self.session_graph.sources)
-                d = self.cache.get_source_frame(src.id, sf)
-                if d is None:
-                    r = self._get_reader_for_source(src)
-                    if r:
-                        if is_fast_transport or is_playing_now:
-                            if hasattr(self, "reader_engine") and self.reader_engine:
-                                self.reader_engine.request_immediate_frame(
-                                    src.id, sf, frame, reader=r, downsample=prefer_proxy, callback=self._on_immediate_frame_ready
-                                )
-                        elif sync_read_allowed:
-                            d = self._normalize_frame_data(r.read_frame(sf))
-                            if d is not None:
-                                self.cache.put_source_frame(src.id, sf, d, force=True)
-                return d
+            layout_cache_key = f"layout:{viewable.id}:{viewable.scale_pct}:{','.join(viewable.source_ids)}"
+            comp_data = self.cache.get_source_frame(layout_cache_key, frame) if hasattr(self, "cache") else None
+            if comp_data is None:
+                all_tiles_hit = True
 
-            comp_data = composite_layout_grid(
-                viewable,
-                self.session_graph.sources,
-                _fetch,
-            )
+                def _fetch(src: SourceItem) -> Optional[np.ndarray]:
+                    nonlocal all_tiles_hit
+                    sf = viewable.resolve_tile_frame(src, frame, self.session_graph.sources)
+                    d = self.cache.get_source_frame(src.id, sf)
+                    if d is None:
+                        all_tiles_hit = False
+                        r = self._get_reader_for_source(src)
+                        if r:
+                            if is_fast_transport or is_playing_now:
+                                if hasattr(self, "reader_engine") and self.reader_engine:
+                                    self.reader_engine.request_immediate_frame(
+                                        src.id, sf, frame, reader=r, downsample=prefer_proxy, callback=self._on_immediate_frame_ready
+                                    )
+                            elif sync_read_allowed:
+                                d = self._normalize_frame_data(r.read_frame(sf))
+                                if d is not None:
+                                    self.cache.put_source_frame(src.id, sf, d, force=True)
+                    return d
 
-            self.viewport.set_reference_frame(None)
+                comp_data = composite_layout_grid(
+                    viewable,
+                    self.session_graph.sources,
+                    _fetch,
+                )
+                if comp_data is not None and all_tiles_hit and hasattr(self, "cache") and self.cache.mode != CacheMode.OFF:
+                    self.cache.put_source_frame(layout_cache_key, frame, comp_data)
+
+            self.viewport.set_reference_frame(None, repaint=(comp_data is None))
             if comp_data is not None:
                 self.viewport.set_primary_frame(frame, comp_data)
                 if hasattr(comp_data, "shape") and len(comp_data.shape) >= 2:

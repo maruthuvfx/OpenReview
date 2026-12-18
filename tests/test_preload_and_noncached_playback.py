@@ -425,3 +425,69 @@ def test_viewport_drop_probes_asynchronously_without_blocking_gui(qtbot, tmp_pat
     _pump_events(qtbot, lambda: len(created_stacks) == 1, timeout_ms=3000)
     assert len(added_batches) == 1
     assert created_stacks == [("Default stack", ["src_drop"])]
+
+
+def test_layout_compositor_outputs_float16_and_skips_f32_roundtrip():
+    from openreview.core.layout_compositor import composite_layout_grid
+    from openreview.models.session_graph import LayoutView, SourceItem
+
+    s1 = SourceItem(id="s1", name="A", width=160, height=90)
+    s2 = SourceItem(id="s2", name="B", width=160, height=90)
+    layout = LayoutView(id="lay1", name="Grid", source_ids=["s1", "s2"], scale_pct=50)
+    tile = np.full((90, 160, 4), 0.5, dtype=np.float16)
+
+    comp = composite_layout_grid(layout, {"s1": s1, "s2": s2}, lambda _src: tile)
+    assert comp.dtype == np.float16
+    assert comp.shape[2] == 4
+
+
+def test_stack_switch_mode_skips_hidden_layer_b_upload(qtbot):
+    from openreview.models.session_graph import StackView, SourceItem
+    from openreview.widgets.viewport import ViewportCanvas
+    from openreview.ui.main_window import MainWindow
+
+    src_a = SourceItem(id="sa", name="A", width=64, height=64)
+    src_b = SourceItem(id="sb", name="B", width=64, height=64)
+    stk = StackView(id="stk1", name="Stack", source_ids=["sa", "sb"], compare_mode="switch")
+    stk.index_a = 0
+    stk.index_b = 1
+    stk.current_layer_index = 0
+
+    cache = RingBufferCache(max_memory_mb=16.0, mode=CacheMode.ALL, enable_disk_cache=False)
+    cache.put_source_frame("sa", 10, np.ones((64, 64, 4), dtype=np.float16))
+    cache.put_source_frame("sb", 10, np.zeros((64, 64, 4), dtype=np.float16))
+
+    vp = ViewportCanvas()
+    qtbot.addWidget(vp)
+    ref_calls = []
+    orig_set_ref = vp.set_reference_frame
+    vp.set_reference_frame = lambda data, logical_size=None, repaint=True: (
+        ref_calls.append(data is not None),
+        orig_set_ref(data, logical_size=logical_size, repaint=repaint),
+    )
+
+    fake_win = types.SimpleNamespace(
+        cache=cache,
+        clock=types.SimpleNamespace(is_playing=True, shuttle_speed=1.0, current_frame=10),
+        viewport=vp,
+        session_graph=types.SimpleNamespace(
+            sources={"sa": src_a, "sb": src_b},
+            get_active_viewable=lambda: stk,
+        ),
+        sync_engine=types.SimpleNamespace(is_connected=False),
+        _is_scrubbing=False,
+        _async_drop_active=False,
+        _sync_viewport_pixel_aspect=lambda *a, **kw: None,
+        _update_pinned_frame=lambda *a, **kw: None,
+        _update_resolution_status=lambda *a, **kw: None,
+        _update_hud_scopes=lambda *a, **kw: None,
+        _sync_matte_frame=lambda *a, **kw: None,
+        _trigger_prefetch=lambda: None,
+        _can_broadcast_presenter=lambda: False,
+    )
+
+    MainWindow._on_frame_changed(fake_win, 10)
+    # In 'switch' mode showing Layer A, Layer B must NOT be fetched or uploaded
+    assert True not in ref_calls
+    assert vp._image_a is not None
+    assert vp._image_b is None

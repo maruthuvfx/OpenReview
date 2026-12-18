@@ -147,8 +147,8 @@ def composite_layout_grid(
     total_w = cols * tile_w
     total_h = rows * tile_h
 
-    # Canvas initialized to pure black (0.0) with opaque alpha
-    canvas = np.zeros((total_h, total_w, 4), dtype=np.float32)
+    # Canvas initialized to pure black (0.0) with opaque alpha in float16 (matches RGBA16F GPU upload)
+    canvas = np.zeros((total_h, total_w, 4), dtype=np.float16)
     canvas[:, :, 3] = 1.0
 
     for idx, sid in enumerate(layout.source_ids):
@@ -168,8 +168,11 @@ def composite_layout_grid(
         x_end = x_start + tile_w
 
         if tile_frame is not None:
-            # 1. Normalize tile to RGBA float32 in [0.0, 1.0]
-            tile_rgba = normalize_to_rgba_float32(tile_frame)
+            # Fast path: tile is already float16 RGBA (avoid float32 round-trip)
+            if isinstance(tile_frame, np.ndarray) and tile_frame.dtype == np.float16 and tile_frame.ndim == 3 and tile_frame.shape[2] == 4:
+                tile_rgba = tile_frame
+            else:
+                tile_rgba = normalize_to_rgba_float32(tile_frame)
             src_h, src_w = tile_rgba.shape[:2]
 
             # 2. Preserve source aspect ratio within tile cell bounds (letterbox/pillarbox)
@@ -179,6 +182,8 @@ def composite_layout_grid(
                 scaled_h = max(1, int(round(src_h * fit_scale)))
 
                 resized = resize_frame_fast(tile_rgba, scaled_w, scaled_h)
+                if resized.dtype != np.float16:
+                    resized = resized.astype(np.float16, copy=False)
 
                 # Center within tile cell
                 pad_x = (tile_w - scaled_w) // 2
@@ -190,6 +195,8 @@ def composite_layout_grid(
                 ] = resized
             else:
                 resized = resize_frame_fast(tile_rgba, tile_w, tile_h)
+                if resized.dtype != np.float16:
+                    resized = resized.astype(np.float16, copy=False)
                 canvas[y_start:y_end, x_start:x_end] = resized
         else:
             # Unused or empty tile: seamless pure black with no borders

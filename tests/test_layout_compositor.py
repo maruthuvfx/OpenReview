@@ -70,7 +70,7 @@ def test_composite_layout_grid_prevents_color_washout():
 
     comp = composite_layout_grid(layout, sources, fetcher)
 
-    assert comp.dtype == np.float32
+    assert comp.dtype == np.float16
     # Crucial assertion: values must be in [0.0, 1.0], NEVER blown out to ~200.0!
     assert comp.max() <= 1.0001
     assert comp.min() >= 0.0

@@ -1658,6 +1658,7 @@ class ViewportCanvas(QOpenGLWidget):
         self,
         image_data: Optional[np.ndarray],
         logical_size: Optional[Tuple[int, int]] = None,
+        repaint: bool = True,
     ) -> None:
         if isinstance(image_data, (tuple, list)):
             image_data = next((x for x in image_data if isinstance(x, np.ndarray)), None)
@@ -1672,7 +1673,8 @@ class ViewportCanvas(QOpenGLWidget):
             self._texture_b.destroy()
             self._texture_b = None
             self._texture_b_fmt = None
-        self.update()
+        if repaint:
+            self.update()
 
     def set_secondary_frame(
         self,
