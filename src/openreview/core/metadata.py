@@ -163,6 +163,15 @@ def extract_media_metadata(file_path: Optional[str]) -> Dict[str, Any]:
                             meta["video_bitrate_str"] = f"{v_br / 1_000_000.0:.2f} Mbps ({v_br // 1000:,} kbps)"
                         meta["width"] = int(stream.get("width", 0))
                         meta["height"] = int(stream.get("height", 0))
+                        sar_str = str(stream.get("sample_aspect_ratio", "") or "").strip()
+                        if ":" in sar_str:
+                            try:
+                                num_s, den_s = sar_str.split(":", 1)
+                                num_v, den_v = float(num_s), float(den_s)
+                                if num_v > 0 and den_v > 0:
+                                    meta["pixel_aspect"] = num_v / den_v
+                            except Exception:
+                                pass
                         meta["bits_per_sample"] = stream.get("bits_per_raw_sample", "")
                         meta["nb_frames"] = int(stream.get("nb_frames", 0))
                         meta["fps_str"] = stream.get("avg_frame_rate", "")

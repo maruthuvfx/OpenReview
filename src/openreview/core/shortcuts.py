@@ -213,6 +213,7 @@ class ShortcutManager(QObject):
             ("edit.undo", "Global Undo", "Edit", "Ctrl+Z", "Undo last action across application"),
             ("edit.redo", "Global Redo", "Edit", "Ctrl+Shift+Z", "Redo last undone action"),
             ("annot.toggle_pen", "Toggle Pen Drawing Tool", "Annotations", "D", "Enable or disable freehand pencil draw"),
+            ("annot.toggle_text", "Toggle Text Annotation Tool", "Annotations", "T", "Enable or disable text annotation tool"),
             ("annot.undo", "Undo Annotation", "Annotations", "Ctrl+Z", "Undo last drawing action on active frame"),
             ("annot.redo", "Redo Annotation", "Annotations", "Ctrl+Shift+Z", "Redo last undone drawing action on active frame"),
             ("annot.clear_frame", "Clear Frame Annotations", "Annotations", "Delete", "Erase all drawings on the current frame"),

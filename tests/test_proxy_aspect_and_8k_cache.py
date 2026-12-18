@@ -122,3 +122,69 @@ def test_rust_engine_bounded_ram_proxy_and_async_lz4_disk_1000_frames():
         assert eng.get_source_proxy_scale("seq_8k") == 2
         eng.set_source_proxy_scale("seq_8k", 1)
         assert eng.get_source_proxy_scale("seq_8k") == 1
+
+
+def test_downsample_frame_preserves_aspect_ratio_for_non_divisible_dims():
+    from openreview.core.reader import downsample_frame_preserve_aspect
+
+    orig_w, orig_h = 1921, 803  # CinemaScope non-divisible by 4
+    arr = np.zeros((orig_h, orig_w, 4), dtype=np.float16)
+    proxy = downsample_frame_preserve_aspect(arr, 4)
+
+    orig_aspect = orig_w / float(orig_h)
+    proxy_aspect = proxy.shape[1] / float(proxy.shape[0])
+    assert abs(proxy_aspect - orig_aspect) < 0.01
+
+
+def test_viewport_proxy_without_logical_size_preserves_established_native_aspect(qapp):
+    vp = ViewportCanvas()
+    orig_w, orig_h = 4096, 1716
+    full_frame = np.zeros((orig_h, orig_w, 4), dtype=np.float16)
+    vp.set_primary_frame(1001, full_frame, logical_size=(orig_w, orig_h), is_proxy=False)
+
+    # Proxy arrives with logical_size=None: must keep (orig_w, orig_h) instead of shrinking to proxy dims
+    proxy_frame = np.zeros((429, 1024, 4), dtype=np.float16)
+    vp.set_primary_frame(1002, proxy_frame, logical_size=None, is_proxy=True)
+    assert (vp._img_width, vp._img_height) == (orig_w, orig_h)
+
+
+def test_pixel_aspect_adopted_from_source_and_manual_override_persists_per_source(qapp):
+    import types
+    from openreview.models.session_graph import SourceItem
+    from openreview.ui.main_window import MainWindow
+
+    src_anamorphic = SourceItem(id="src_a", name="Anamorphic", width=2048, height=1080, pixel_aspect=2.0)
+    src_square = SourceItem(id="src_b", name="Square", width=1920, height=1080, pixel_aspect=1.0)
+    active = {"view": src_anamorphic}
+
+    vp = ViewportCanvas()
+    fake_win = types.SimpleNamespace(
+        viewport=vp,
+        session_graph=types.SimpleNamespace(
+            sources={"src_a": src_anamorphic, "src_b": src_square},
+            get_active_viewable=lambda: active["view"],
+        ),
+        pref_mgr=types.SimpleNamespace(prefs=types.SimpleNamespace(viewport=types.SimpleNamespace(pixel_aspect_ratio=1.0))),
+    )
+    fake_win._get_active_par_source = lambda: MainWindow._get_active_par_source(fake_win)
+    fake_win._sync_viewport_pixel_aspect = lambda src=None, fallback_par=None: MainWindow._sync_viewport_pixel_aspect(fake_win, src, fallback_par)
+    fake_win._record_manual_pixel_aspect = lambda par: MainWindow._record_manual_pixel_aspect(fake_win, par)
+
+    # 1. Adopting original media PAR (2.0 instead of locked 1.0)
+    MainWindow._sync_viewport_pixel_aspect(fake_win, src_anamorphic)
+    assert vp.pixel_aspect_ratio == pytest.approx(2.0)
+
+    # 2. Manual override on src_a
+    MainWindow._on_manual_pixel_aspect_changed(fake_win, 1.457)
+    assert vp.pixel_aspect_ratio == pytest.approx(1.457)
+    assert src_anamorphic.manual_pixel_aspect == pytest.approx(1.457)
+
+    # 3. Switch to src_b -> adopts src_b's original media PAR (1.0)
+    active["view"] = src_square
+    MainWindow._sync_viewport_pixel_aspect(fake_win, src_square)
+    assert vp.pixel_aspect_ratio == pytest.approx(1.0)
+
+    # 4. Switch back to src_a -> restores manual override (1.457)
+    active["view"] = src_anamorphic
+    MainWindow._sync_viewport_pixel_aspect(fake_win, src_anamorphic)
+    assert vp.pixel_aspect_ratio == pytest.approx(1.457)

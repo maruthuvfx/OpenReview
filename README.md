@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/maruthuvfx/OpenReview/releases/latest"><img src="https://img.shields.io/badge/Release-v2.2.0-007acc?style=flat-square&logo=github" alt="Release v2.2.0" /></a>
+  <a href="https://github.com/maruthuvfx/OpenReview/releases/latest"><img src="https://img.shields.io/badge/Release-v2.3.0-007acc?style=flat-square&logo=github" alt="Release v2.3.0" /></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="License: MIT" /></a>
   <a href="https://python.org"><img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=flat-square&logo=python" alt="Python 3.10+" /></a>
   <a href="https://www.qt.io/"><img src="https://img.shields.io/badge/GUI-PySide6%20%7C%20Qt6-green.svg?style=flat-square&logo=qt" alt="PySide6 / Qt6" /></a>
@@ -38,21 +38,22 @@
 
 ## 📦 Binary Downloads & Distribution Matrix
 
-Pre-built standalone distributions for **OpenReview v2.2.0** are hosted directly on **[GitHub Releases](https://github.com/maruthuvfx/OpenReview/releases/tag/v2.2.0)**.
+Pre-built standalone distributions for **OpenReview v2.3.0** are hosted directly on **[GitHub Releases](https://github.com/maruthuvfx/OpenReview/releases/tag/v2.3.0)**.
 
 | Platform / Edition | Package Format | Target Architecture | Description | Download |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows 64-bit** | `.msi` Installer | `x86_64` (Win 10/11) | Full interactive Windows installer with Start Menu shortcut, desktop icon, and file associations. | [**Download .msi**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.2.0/OpenReview-2.2.0-win64.msi) |
-| **Windows 64-bit Portable** | `.zip` Archive | `x86_64` (Win 10/11) | Zero-install standalone directory. Unzip anywhere and double-click `OpenReview.exe` to run. | [**Download .zip**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.2.0/OpenReview-2.2.0-win64-portable.zip) |
-| **Linux (Debian / Ubuntu)** | `.deb` Package | `amd64` (Ubuntu 20.04+, Debian 11+) | Native Debian package installing desktop integration, `/opt/openreview`, and terminal launcher. | [**Download .deb**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.2.0/openreview_2.2.0_amd64.deb) |
-| **Linux (RHEL / Fedora)** | `.rpm` Package | `x86_64` (RHEL 8/9, Rocky, Fedora) | Standard RedHat package with system desktop entry, MIME types, and icon deployment. | [**Download .rpm**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.2.0/openreview-2.2.0-1.x86_64.rpm) |
+| **Windows 64-bit** | `.msi` Installer | `x86_64` (Win 10/11) | Full interactive Windows installer with Start Menu shortcut, desktop icon, and file associations. | [**Download .msi**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.3.0/OpenReview-2.3.0-win64.msi) |
+| **Windows 64-bit Portable** | `.zip` Archive | `x86_64` (Win 10/11) | Zero-install standalone directory. Unzip anywhere and double-click `OpenReview.exe` to run. | [**Download .zip**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.3.0/OpenReview-2.3.0-win64-portable.zip) |
+| **Linux (Debian / Ubuntu)** | `.deb` Package | `amd64` (Ubuntu 20.04+, Debian 11+) | Native Debian package installing desktop integration, `/opt/openreview`, and terminal launcher. | [**Download .deb**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.3.0/openreview_2.3.0_amd64.deb) |
+| **Linux (RHEL / Fedora)** | `.rpm` Package | `x86_64` (RHEL 8/9, Rocky, Fedora) | Standard RedHat package with system desktop entry, MIME types, and icon deployment. | [**Download .rpm**](https://github.com/maruthuvfx/OpenReview/releases/download/v2.3.0/openreview-2.3.0-1.x86_64.rpm) |
 | **Python Source** | PyPI / Editable | Cross-platform | Run directly from source in any Python 3.10+ virtual environment. | `pip install -e .` |
 
 ---
 
 ## 🚀 Key Studio Capabilities
 
-- **3-Tier Native Rust + Python Caching & 8K Proxy Engine**: Compiled Rust `openreview_engine` with Rayon zero-GIL decoding, Tier-1 RAM ring buffer, Tier-2 LZ4 NVMe disk spillover, and Uniform Proxy downscaling (1/2, 1/4) with locked aspect-ratio preservation for 1,000+ frame 8K+ plates.
+- **3-Tier Native Rust + Python Caching & Continuous Preloading**: Compiled Rust `openreview_engine` with Rayon zero-GIL decoding, continuous `PLAY_AHEAD` preloading across Tier-1 RAM + Tier-2 LZ4 NVMe disk spillover, distance-aware eviction, and Uniform Proxy downscaling (`1/2`, `1/4`) with locked aspect-ratio preservation for 1,000+ frame 8K+ plates.
+- **EXR DisplayWindow Clipping & Overscan BBox Warning**: Automatically conforms EXR `dataWindow` overscan/underscan regions to `displayWindow` and surfaces an interactive on-viewport bounding-box warning banner when renders exceed format bounds.
 - **Multi-Track Editorial Timeline Mode (`F10`) & Conform**: Full NLE timeline workspace with unlimited video/audio tracks, CMX 3600 EDL/XML/AAF/OpenTimelineIO conform, stackable GPU soft effects, and bidirectional editorial cut list spreadsheet.
 - **Hardware-Accelerated OpenGL 3.3+ Viewport**: Double-buffered Asynchronous Pixel Buffer Object (PBO) DMA texture streaming, native `RGBA16F` / `RGBA32F` floating-point textures, and sub-pixel bilinear and nearest filtering.
 - **Async Source Loader**: Multi-threaded non-blocking loader for massive multi-part OpenEXR sequences and high-bitrate video containers with real-time progress and cancellation tokens.
@@ -129,6 +130,16 @@ Pre-built standalone distributions for **OpenReview v2.2.0** are hosted directly
 <td width="50%" valign="top">
   <img src="docs/html/assets/screenshots/hud_scopes_async.png" alt="Asynchronous Waveform and Vectorscope" />
   <p align="center"><em><strong>Figure 13: Off-Thread Waveform &amp; Vectorscope Scopes</strong><br>Real-time RGB Overlay, Parade, Luma, and Rec.709 Vectorscope phosphor traces with zero viewport stutter.</em></p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+  <img src="docs/html/assets/screenshots/viewport_exr_bbox_warning.png" alt="EXR DisplayWindow Clipping and Overscan BBox Warning" />
+  <p align="center"><em><strong>Figure 14: EXR DisplayWindow Clipping &amp; BBox Warning</strong><br>Conforms overscan <code>dataWindow</code> bounds to <code>displayWindow</code> and alerts artists when EXR bounding boxes exceed format.</em></p>
+</td>
+<td width="50%" valign="top">
+  <img src="docs/html/assets/screenshots/hud_dailies_sync.png" alt="Strict Remote Dailies Sync" />
+  <p align="center"><em><strong>Figure 15: Strict Remote Dailies Sync (`Ctrl+Shift+D`)</strong><br>Full-state late-joiner sync, presenter-to-follower playback/color/stroke mirroring, and strict follower transport lock.</em></p>
 </td>
 </tr>
 </table>

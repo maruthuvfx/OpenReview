@@ -51,6 +51,8 @@ class SourceItem:
     is_proxy: bool = False
     proxy_resolved: bool = True
     premultiplied: Optional[bool] = None
+    pixel_aspect: Optional[float] = None
+    manual_pixel_aspect: Optional[float] = None
 
     def __post_init__(self):
         if self.colorspace:
@@ -153,6 +155,8 @@ class SourceItem:
             "is_proxy": self.is_proxy,
             "proxy_resolved": self.proxy_resolved,
             "premultiplied": bool(self.premultiplied),
+            "pixel_aspect": self.pixel_aspect,
+            "manual_pixel_aspect": self.manual_pixel_aspect,
         }
 
     @classmethod
@@ -183,6 +187,8 @@ class SourceItem:
             is_proxy=bool(data.get("is_proxy", False)),
             proxy_resolved=bool(data.get("proxy_resolved", True)),
             premultiplied=data.get("premultiplied"),
+            pixel_aspect=float(data["pixel_aspect"]) if data.get("pixel_aspect") is not None else None,
+            manual_pixel_aspect=float(data["manual_pixel_aspect"]) if data.get("manual_pixel_aspect") is not None else None,
         )
 
 
@@ -647,6 +653,9 @@ def build_source_item_from_path(path: str, parent_folder_id: Optional[str] = Non
         except Exception:
             meta = {}
         det_cs = detect_media_input_colorspace(first_frame_path, meta)
+        seq_w = int(meta.get("width") or 0) or 1920
+        seq_h = int(meta.get("height") or 0) or 1080
+        seq_par = float(meta["pixel_aspect"]) if meta.get("pixel_aspect") else None
         return SourceItem(
             name=pat_name,
             path=path,
@@ -654,12 +663,13 @@ def build_source_item_from_path(path: str, parent_folder_id: Optional[str] = Non
             start_frame=seq_info.start_frame,
             end_frame=seq_info.end_frame,
             fps=24.0,
-            width=1920,
-            height=1080,
+            width=seq_w,
+            height=seq_h,
             colorspace=det_cs.name,
             input_space=det_cs.id,
             codec="Image Sequence",
             parent_folder_id=parent_folder_id,
+            pixel_aspect=seq_par,
         )
     elif is_video_file(path):
         try:
@@ -669,6 +679,7 @@ def build_source_item_from_path(path: str, parent_folder_id: Optional[str] = Non
         det_cs = detect_media_input_colorspace(path, meta)
         try:
             reader = VideoMediaReader(path)
+            vid_par = float(meta["pixel_aspect"]) if meta.get("pixel_aspect") else None
             return SourceItem(
                 name=name,
                 path=path,
@@ -678,6 +689,7 @@ def build_source_item_from_path(path: str, parent_folder_id: Optional[str] = Non
                 fps=reader.fps,
                 width=reader.width,
                 height=reader.height,
+                pixel_aspect=vid_par,
                 colorspace=det_cs.name,
                 input_space=det_cs.id,
                 codec="Video",
@@ -715,6 +727,9 @@ def build_source_item_from_path(path: str, parent_folder_id: Optional[str] = Non
         except Exception:
             meta = {}
         det_cs = detect_media_input_colorspace(path, meta)
+        still_w = int(meta.get("width") or 0) or 1920
+        still_h = int(meta.get("height") or 0) or 1080
+        still_par = float(meta["pixel_aspect"]) if meta.get("pixel_aspect") else None
         return SourceItem(
             name=name,
             path=path,
@@ -722,10 +737,13 @@ def build_source_item_from_path(path: str, parent_folder_id: Optional[str] = Non
             start_frame=1001,
             end_frame=1001,
             fps=24.0,
+            width=still_w,
+            height=still_h,
             colorspace=det_cs.name,
             input_space=det_cs.id,
             codec="Still Image",
             parent_folder_id=parent_folder_id,
+            pixel_aspect=still_par,
         )
 
 

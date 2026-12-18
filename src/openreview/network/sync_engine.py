@@ -31,8 +31,14 @@ class DailiesSyncEngine(QObject):
     remote_media_received = Signal(str)      # media path / filename
     remote_color_received = Signal(dict)      # color grade payload
     remote_stroke_received = Signal(int, dict) # (frame, stroke dict)
+    remote_frame_strokes_received = Signal(int, list)  # (frame, list of stroke dicts)
     remote_annotations_cleared = Signal(int) # frame (-1 for all)
     remote_note_received = Signal(int, str)  # (frame, note text)
+    remote_full_state_received = Signal(dict)  # full session snapshot for late-joiners
+    remote_viewport_received = Signal(dict)    # pan, zoom, flip, rotation, wipe
+    remote_frame_image_received = Signal(dict) # fallback compressed frame payload
+    remote_frame_requested = Signal(int)       # presenter asked to stream frame N
+    state_sync_requested = Signal(str)       # emitted on presenter when peer joins
     chat_message_received = Signal(str, str) # (sender, text)
 
     def __init__(self, parent: Optional[QObject] = None):
@@ -334,6 +340,15 @@ class DailiesSyncEngine(QObject):
                 except RuntimeError:
                     pass
                 self._broadcast_peer_list()
+                if self.is_presenter:
+                    self.state_sync_requested.emit(joined_name)
+                else:
+                    # Ask the remote presenter to broadcast full state for the new joiner
+                    self._relay_to_other_clients({
+                        "type": "REQUEST_STATE",
+                        "sender": self._username,
+                        "payload": {"target": joined_name},
+                    }, exclude_socket=source_socket)
                 return
 
             self._relay_to_other_clients(msg, exclude_socket=source_socket)
@@ -357,23 +372,48 @@ class DailiesSyncEngine(QObject):
             self.peer_list_updated.emit(peers)
 
         elif msg_type == "PLAYBACK":
-            if self._is_following or sender == self._presenter:
+            if self._is_following and (sender == self._presenter or not self.is_presenter):
                 self.remote_playback_received.emit(payload)
 
         elif msg_type == "MEDIA":
-            if self._is_following:
+            if self._is_following and (sender == self._presenter or not self.is_presenter):
                 path = payload.get("path", "")
                 if path:
                     self.remote_media_received.emit(path)
 
         elif msg_type == "COLOR":
-            if self._is_following:
+            if self._is_following and (sender == self._presenter or not self.is_presenter):
                 self.remote_color_received.emit(payload)
+
+        elif msg_type == "FULL_STATE":
+            if self._is_following and sender != self._username:
+                self.remote_full_state_received.emit(payload)
+
+        elif msg_type == "VIEWPORT":
+            if self._is_following and (sender == self._presenter or not self.is_presenter):
+                self.remote_viewport_received.emit(payload)
+
+        elif msg_type == "FRAME_IMAGE":
+            if self._is_following and sender != self._username:
+                self.remote_frame_image_received.emit(payload)
+
+        elif msg_type == "REQUEST_FRAME":
+            if self.is_presenter:
+                self.remote_frame_requested.emit(int(payload.get("frame", 1001)))
+
+        elif msg_type == "REQUEST_STATE":
+            if self.is_presenter:
+                self.state_sync_requested.emit(payload.get("target", sender))
 
         elif msg_type == "STROKE":
             frame = payload.get("frame", 1001)
             stroke_data = payload.get("stroke", {})
             self.remote_stroke_received.emit(frame, stroke_data)
+
+        elif msg_type == "FRAME_STROKES":
+            frame = payload.get("frame", 1001)
+            strokes_list = payload.get("strokes", [])
+            self.remote_frame_strokes_received.emit(frame, strokes_list)
 
         elif msg_type == "CLEAR_ANNOTATIONS":
             frame = payload.get("frame", -1)
@@ -392,6 +432,8 @@ class DailiesSyncEngine(QObject):
             new_pres = payload.get("username", sender)
             self._presenter = new_pres
             self.presenter_changed.emit(new_pres)
+            if self.is_presenter:
+                self.state_sync_requested.emit("")
 
     def _relay_to_other_clients(self, msg: Dict[str, Any], exclude_socket: Optional[QTcpSocket] = None) -> None:
         data = (json.dumps(msg) + "\n").encode("utf-8")
@@ -481,18 +523,99 @@ class DailiesSyncEngine(QObject):
         channel_mode: int = 0,
         input_space: int = 0,
         view_transform: int = 0,
+        saturation: float = 1.0,
+        ocio_colorspace: Optional[str] = None,
     ) -> None:
         if not self.is_connected:
             return
+        payload: Dict[str, Any] = {
+            "exposure_ev": exposure_ev,
+            "gamma": gamma,
+            "channel_mode": channel_mode,
+            "input_space": input_space,
+            "view_transform": view_transform,
+            "saturation": saturation,
+        }
+        if ocio_colorspace:
+            payload["ocio_colorspace"] = ocio_colorspace
         self._send_raw_message({
             "type": "COLOR",
             "sender": self._username,
+            "payload": payload,
+        })
+
+    def broadcast_full_state(self, state: Dict[str, Any]) -> None:
+        if not self.is_connected:
+            return
+        self._send_raw_message({
+            "type": "FULL_STATE",
+            "sender": self._username,
+            "payload": state,
+        })
+
+    def broadcast_frame_strokes(self, frame: int, strokes: List[Dict[str, Any]]) -> None:
+        if not self.is_connected:
+            return
+        self._send_raw_message({
+            "type": "FRAME_STROKES",
+            "sender": self._username,
             "payload": {
-                "exposure_ev": exposure_ev,
-                "gamma": gamma,
-                "channel_mode": channel_mode,
-                "input_space": input_space,
-                "view_transform": view_transform,
+                "frame": frame,
+                "strokes": strokes,
+            },
+        })
+
+    def broadcast_viewport(
+        self,
+        pan_x: float,
+        pan_y: float,
+        zoom: float,
+        flip_x: bool = False,
+        flip_y: bool = False,
+        rotation: int = 0,
+        wipe_position: Optional[float] = None,
+        wipe_angle_deg: Optional[float] = None,
+    ) -> None:
+        if not self.is_connected:
+            return
+        payload: Dict[str, Any] = {
+            "pan_x": float(pan_x),
+            "pan_y": float(pan_y),
+            "zoom": float(zoom),
+            "flip_x": bool(flip_x),
+            "flip_y": bool(flip_y),
+            "rotation": int(rotation),
+        }
+        if wipe_position is not None:
+            payload["wipe_position"] = float(wipe_position)
+        if wipe_angle_deg is not None:
+            payload["wipe_angle_deg"] = float(wipe_angle_deg)
+        self._send_raw_message({
+            "type": "VIEWPORT",
+            "sender": self._username,
+            "payload": payload,
+        })
+
+    def request_remote_frame(self, frame: int) -> None:
+        if not self.is_connected:
+            return
+        self._send_raw_message({
+            "type": "REQUEST_FRAME",
+            "sender": self._username,
+            "payload": {"frame": int(frame)},
+        })
+
+    def broadcast_frame_image(self, frame: int, image_b64: str, width: int, height: int) -> None:
+        if not self.is_connected:
+            return
+        self._send_raw_message({
+            "type": "FRAME_IMAGE",
+            "sender": self._username,
+            "payload": {
+                "frame": int(frame),
+                "image_b64": image_b64,
+                "width": int(width),
+                "height": int(height),
             },
         })
 

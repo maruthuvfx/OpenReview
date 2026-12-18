@@ -138,6 +138,81 @@ def get_exr_channels(path: str) -> Dict[str, Any]:
         return {"all_channels": [], "layers": {}, "cryptomatte_layers": [], "views": []}
 
 
+def get_exr_windows(path: str) -> Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]]:
+    """Read (dataWindow, displayWindow) inclusive bounds from an EXR header."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        import OpenEXR
+        inp = OpenEXR.InputFile(path)
+        header = inp.header()
+        dw = header.get("dataWindow")
+        disp = header.get("displayWindow")
+        inp.close()
+        if dw is None or disp is None:
+            return None
+        return (
+            (int(dw.min.x), int(dw.min.y), int(dw.max.x), int(dw.max.y)),
+            (int(disp.min.x), int(disp.min.y), int(disp.max.x), int(disp.max.y)),
+        )
+    except Exception:
+        return None
+
+
+def has_exr_bbox_overflow(
+    data_window: Optional[Tuple[int, int, int, int]],
+    display_window: Optional[Tuple[int, int, int, int]],
+) -> bool:
+    """Return True if EXR dataWindow (Bounding Box) extends outside displayWindow (Format)."""
+    if not data_window or not display_window:
+        return False
+    wx0, wy0, wx1, wy1 = data_window
+    dx0, dy0, dx1, dy1 = display_window
+    return wx0 < dx0 or wy0 < dy0 or wx1 > dx1 or wy1 > dy1
+
+
+def conform_exr_to_display_window(
+    arr: np.ndarray,
+    data_window: Tuple[int, int, int, int],
+    display_window: Tuple[int, int, int, int],
+) -> np.ndarray:
+    """
+    Conform a decoded EXR dataWindow array to its displayWindow (Format) bounds:
+    clips any overscan pixels outside displayWindow and zero-pads/offsets if smaller.
+    """
+    if arr is None or data_window == display_window:
+        return arr
+    wx0, wy0, wx1, wy1 = data_window
+    dx0, dy0, dx1, dy1 = display_window
+    disp_w = dx1 - dx0 + 1
+    disp_h = dy1 - dy0 + 1
+    if disp_w <= 0 or disp_h <= 0:
+        return arr
+
+    channels = arr.shape[2] if arr.ndim >= 3 else 1
+    out = FrameBufferPool.instance().acquire((disp_h, disp_w, channels), arr.dtype)
+    out.fill(0)
+
+    ix0 = max(wx0, dx0)
+    iy0 = max(wy0, dy0)
+    ix1 = min(wx1, dx1)
+    iy1 = min(wy1, dy1)
+    if ix0 <= ix1 and iy0 <= iy1:
+        sx0 = ix0 - wx0
+        sx1 = min(arr.shape[1], ix1 - wx0 + 1)
+        sy0 = iy0 - wy0
+        sy1 = min(arr.shape[0], iy1 - wy0 + 1)
+        copy_w = sx1 - sx0
+        copy_h = sy1 - sy0
+        if copy_w > 0 and copy_h > 0:
+            ox0 = ix0 - dx0
+            oy0 = iy0 - dy0
+            out[oy0:oy0 + copy_h, ox0:ox0 + copy_w] = arr[sy0:sy1, sx0:sx1]
+
+    FrameBufferPool.instance().release(arr)
+    return out
+
+
 def read_exr(
     path: str,
     layer: Optional[str] = None,
@@ -169,6 +244,9 @@ def read_exr(
             shape = (native_frame.height, native_frame.width, 4)
             out = FrameBufferPool.instance().acquire(shape, dtype)
             np.copyto(out, np.frombuffer(native_frame.as_memoryview(), dtype=dtype).reshape(shape))
+            wins = get_exr_windows(path)
+            if wins is not None:
+                out = conform_exr_to_display_window(out, wins[0], wins[1])
             return out
         except Exception:
             pass
@@ -181,6 +259,9 @@ def read_exr(
         inp = OpenEXR.InputFile(path)
         header = inp.header()
         dw = header["dataWindow"]
+        disp = header.get("displayWindow", dw)
+        dw_tuple = (int(dw.min.x), int(dw.min.y), int(dw.max.x), int(dw.max.y))
+        disp_tuple = (int(disp.min.x), int(disp.min.y), int(disp.max.x), int(disp.max.y))
         w = dw.max.x - dw.min.x + 1
         h = dw.max.y - dw.min.y + 1
 
@@ -219,7 +300,11 @@ def read_exr(
                 g_vis = np.where(mask, g_vis, 0.0)
                 b_vis = np.where(mask, b_vis, 0.0)
                 a_vis = np.clip(cov_buf, 0.0, 1.0)
-                return np.ascontiguousarray(np.stack([r_vis, g_vis, b_vis, a_vis], axis=-1), dtype=np.float32)
+                return conform_exr_to_display_window(
+                    np.ascontiguousarray(np.stack([r_vis, g_vis, b_vis, a_vis], axis=-1), dtype=np.float32),
+                    dw_tuple,
+                    disp_tuple,
+                )
 
         # Target channels based on layer
         if layer and layer != "beauty":
@@ -240,14 +325,22 @@ def read_exr(
                     s_min = float(single_val.min())
                     s_max = float(single_val.max())
                     vis = (single_val - s_min) / max(1e-6, s_max - s_min) if s_max > s_min else single_val
-                    return np.ascontiguousarray(np.stack([vis, vis, vis, np.ones_like(vis)], axis=-1), dtype=np.float32)
+                    return conform_exr_to_display_window(
+                        np.ascontiguousarray(np.stack([vis, vis, vis, np.ones_like(vis)], axis=-1), dtype=np.float32),
+                        dw_tuple,
+                        disp_tuple,
+                    )
 
                 r = np.frombuffer(inp.channel(r_ch, pt_float), dtype=np.float32).reshape((h, w)) if r_ch else np.zeros((h, w), dtype=np.float32)
                 g = np.frombuffer(inp.channel(g_ch, pt_float), dtype=np.float32).reshape((h, w)) if g_ch else r.copy()
                 b = np.frombuffer(inp.channel(b_ch, pt_float), dtype=np.float32).reshape((h, w)) if b_ch else r.copy()
                 a = np.frombuffer(inp.channel(a_ch, pt_float), dtype=np.float32).reshape((h, w)) if a_ch else np.ones((h, w), dtype=np.float32)
                 inp.close()
-                return np.ascontiguousarray(np.stack([r, g, b, a], axis=-1), dtype=np.float32)
+                return conform_exr_to_display_window(
+                    np.ascontiguousarray(np.stack([r, g, b, a], axis=-1), dtype=np.float32),
+                    dw_tuple,
+                    disp_tuple,
+                )
 
         # Default Beauty pass: resolve R, G, B, A, or Y
         r_name = _find_channel_name(["r", "red"], chan_lower, chan_keys)
@@ -299,7 +392,7 @@ def read_exr(
         out[:, :, 1] = g
         out[:, :, 2] = b
         out[:, :, 3] = a
-        return out
+        return conform_exr_to_display_window(out, dw_tuple, disp_tuple)
 
     except Exception as e:
         logger.debug("OpenEXR native reader failed on %s: %s; trying fallback", path, e)

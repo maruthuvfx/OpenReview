@@ -11,6 +11,7 @@ import ctypes
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -165,6 +166,20 @@ class DiskFrameCache:
         self._source_frames: Dict[str, Set[int]] = collections.defaultdict(set)
         self._used_disk_bytes: int = 0
 
+        # Async non-blocking SSD spill queue & in-flight pending map
+        self._pending_writes: Dict[Tuple[str, int], np.ndarray] = {}
+        self._pending_bytes: int = 0
+        self._max_pending_bytes: int = 512 * 1024 * 1024
+        self._write_queue: collections.deque[Tuple[str, int]] = collections.deque()
+        self._write_cond = threading.Condition(self._lock)
+        self._stop_writer = False
+        self._writer_thread = threading.Thread(
+            target=self._async_writer_loop,
+            name="OpenReview-DiskSpillWriter",
+            daemon=True,
+        )
+        self._writer_thread.start()
+
         if self._auto_cleanup:
             atexit.register(self.cleanup)
 
@@ -178,9 +193,16 @@ class DiskFrameCache:
         except Exception:
             return 20 * 1024 * 1024 * 1024
 
+    _ORVF_HEADER = struct.Struct("<4sHHII")
+    _ORVF_DTYPES = {
+        0: np.dtype(np.float16),
+        1: np.dtype(np.uint8),
+        2: np.dtype(np.float32),
+    }
+
     def _file_path(self, source_id: str, frame: int) -> str:
         safe_sid = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(source_id))
-        return os.path.join(self._cache_dir, f"frame_{safe_sid}_{frame}.npy")
+        return os.path.join(self._cache_dir, f"frame_{safe_sid}_{frame}.orvf")
 
     @property
     def cache_dir(self) -> str:
@@ -201,7 +223,7 @@ class DiskFrameCache:
             return False
         key = (source_id, frame)
         with self._lock:
-            return key in self._disk_files
+            return key in self._disk_files or key in self._pending_writes
 
     def get(self, source_id: str, frame: int) -> Optional[np.ndarray]:
         if not source_id:
@@ -209,45 +231,168 @@ class DiskFrameCache:
         key = (source_id, frame)
         path = None
         with self._lock:
+            if key in self._pending_writes:
+                self._access_times[key] = time.time()
+                return self._pending_writes[key]
             if key in self._disk_files:
                 path = self._disk_files[key]
                 self._access_times[key] = time.time()
         if path and os.path.exists(path):
             try:
-                arr = np.load(path)
-                return arr
+                if path.endswith(".orvf"):
+                    with open(path, "rb") as f:
+                        hdr = f.read(self._ORVF_HEADER.size)
+                        if len(hdr) != self._ORVF_HEADER.size:
+                            raise ValueError("Truncated ORVF header")
+                        magic, dtype_code, channels, h, w = self._ORVF_HEADER.unpack(hdr)
+                        if magic != b"ORVF" or dtype_code not in self._ORVF_DTYPES:
+                            raise ValueError("Invalid ORVF header")
+                        dtype = self._ORVF_DTYPES[dtype_code]
+                        raw = f.read()
+                    shape = (h, w, channels) if channels > 0 else (h, w)
+                    arr = np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+                    return arr
+                return np.load(path)
             except Exception:
                 self.delete(source_id, frame)
                 return None
         return None
 
-    def put(self, source_id: str, frame: int, image_data: np.ndarray) -> bool:
-        if not source_id or image_data is None:
-            return False
-        key = (source_id, frame)
+    def _prepare_save_array(self, image_data: np.ndarray) -> np.ndarray:
         save_arr = image_data
         if isinstance(image_data, np.ndarray) and image_data.dtype == np.float32:
             try:
                 save_arr = image_data.astype(np.float16, copy=False)
             except Exception:
                 save_arr = image_data
+        if not save_arr.flags["C_CONTIGUOUS"]:
+            save_arr = np.ascontiguousarray(save_arr)
+        return save_arr
 
+    def _write_frame_file(self, source_id: str, frame: int, save_arr: np.ndarray) -> Tuple[str, int]:
         path = self._file_path(source_id, frame)
         safe_sid = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(source_id))
-        tmp_path = os.path.join(self._cache_dir, f"tmp_{os.getpid()}_{threading.get_ident()}_{safe_sid}_{frame}.npy")
+        tmp_path = os.path.join(self._cache_dir, f"tmp_{os.getpid()}_{threading.get_ident()}_{safe_sid}_{frame}.orvf")
         try:
-            np.save(tmp_path, save_arr)
+            if save_arr.dtype == np.float16:
+                dtype_code = 0
+            elif save_arr.dtype == np.uint8:
+                dtype_code = 1
+            elif save_arr.dtype == np.float32:
+                dtype_code = 2
+            else:
+                # Fallback to .npy for unusual dtypes
+                npy_path = path[:-5] + ".npy"
+                npy_tmp = tmp_path[:-5] + ".npy"
+                np.save(npy_tmp, save_arr)
+                os.replace(npy_tmp, npy_path)
+                return npy_path, os.path.getsize(npy_path)
+
+            h = int(save_arr.shape[0])
+            w = int(save_arr.shape[1]) if save_arr.ndim >= 2 else 1
+            channels = int(save_arr.shape[2]) if save_arr.ndim >= 3 else 0
+            header = self._ORVF_HEADER.pack(b"ORVF", dtype_code, channels, h, w)
+            with open(tmp_path, "wb") as f:
+                f.write(header)
+                f.write(memoryview(save_arr))
             os.replace(tmp_path, path)
-            file_bytes = os.path.getsize(path)
+            return path, os.path.getsize(path)
         except Exception:
             try:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
             except Exception:
                 pass
+            raise
+
+    def get_pending_bytes(self) -> int:
+        with self._lock:
+            return self._pending_bytes
+
+    def put_async(self, source_id: str, frame: int, image_data: np.ndarray) -> bool:
+        """Enqueue a frame for non-blocking background SSD write (with backpressure)."""
+        if not source_id or image_data is None:
+            return False
+        key = (source_id, frame)
+        save_arr = self._prepare_save_array(image_data)
+        arr_bytes = int(save_arr.nbytes) if isinstance(save_arr, np.ndarray) else 0
+        with self._write_cond:
+            if self._cleaned_up or self._stop_writer:
+                return False
+            if self._pending_bytes + arr_bytes > self._max_pending_bytes:
+                pass
+            else:
+                if key in self._pending_writes:
+                    old_arr = self._pending_writes[key]
+                    self._pending_bytes -= int(old_arr.nbytes) if isinstance(old_arr, np.ndarray) else 0
+                else:
+                    self._write_queue.append(key)
+                self._pending_writes[key] = save_arr
+                self._pending_bytes += arr_bytes
+                self._access_times[key] = time.time()
+                self._source_frames[source_id].add(frame)
+                self._write_cond.notify()
+                return True
+        return self.put(source_id, frame, save_arr)
+
+    def _async_writer_loop(self) -> None:
+        while True:
+            with self._write_cond:
+                while not self._write_queue and not self._stop_writer:
+                    self._write_cond.wait(timeout=0.5)
+                if self._stop_writer and not self._write_queue:
+                    return
+                key = self._write_queue.popleft()
+                save_arr = self._pending_writes.get(key)
+            if save_arr is None:
+                continue
+            source_id, frame = key
+            try:
+                path, file_bytes = self._write_frame_file(source_id, frame, save_arr)
+            except Exception:
+                with self._lock:
+                    old_arr = self._pending_writes.pop(key, None)
+                    if isinstance(old_arr, np.ndarray):
+                        self._pending_bytes = max(0, self._pending_bytes - int(old_arr.nbytes))
+                    if key not in self._disk_files and source_id in self._source_frames:
+                        self._source_frames[source_id].discard(frame)
+                continue
+
+            with self._lock:
+                # Only commit if not cleared/deleted while writing
+                if key in self._pending_writes:
+                    old_arr = self._pending_writes.pop(key, None)
+                    if isinstance(old_arr, np.ndarray):
+                        self._pending_bytes = max(0, self._pending_bytes - int(old_arr.nbytes))
+                    if key in self._disk_files:
+                        self._used_disk_bytes -= self._disk_bytes.get(key, 0)
+                    self._disk_files[key] = path
+                    self._disk_bytes[key] = file_bytes
+                    self._access_times[key] = time.time()
+                    self._used_disk_bytes += file_bytes
+                    self._source_frames[source_id].add(frame)
+                    self._evict_if_needed_locked()
+                else:
+                    try:
+                        if os.path.exists(path):
+                            os.remove(path)
+                    except Exception:
+                        pass
+
+    def put(self, source_id: str, frame: int, image_data: np.ndarray) -> bool:
+        if not source_id or image_data is None:
+            return False
+        key = (source_id, frame)
+        save_arr = self._prepare_save_array(image_data)
+        try:
+            path, file_bytes = self._write_frame_file(source_id, frame, save_arr)
+        except Exception:
             return False
 
         with self._lock:
+            old_arr = self._pending_writes.pop(key, None)
+            if isinstance(old_arr, np.ndarray):
+                self._pending_bytes = max(0, self._pending_bytes - int(old_arr.nbytes))
             if key in self._disk_files:
                 self._used_disk_bytes -= self._disk_bytes.get(key, 0)
             self._disk_files[key] = path
@@ -262,6 +407,9 @@ class DiskFrameCache:
         key = (source_id, frame)
         path = None
         with self._lock:
+            old_arr = self._pending_writes.pop(key, None)
+            if isinstance(old_arr, np.ndarray):
+                self._pending_bytes = max(0, self._pending_bytes - int(old_arr.nbytes))
             if key in self._disk_files:
                 path = self._disk_files.pop(key, None)
                 b = self._disk_bytes.pop(key, 0)
@@ -281,6 +429,10 @@ class DiskFrameCache:
         to_del = []
         with self._lock:
             self._source_frames.pop(source_id, None)
+            for k in [k for k in self._pending_writes.keys() if k[0] == source_id]:
+                old_arr = self._pending_writes.pop(k, None)
+                if isinstance(old_arr, np.ndarray):
+                    self._pending_bytes = max(0, self._pending_bytes - int(old_arr.nbytes))
             keys = [k for k in self._disk_files.keys() if k[0] == source_id]
             for k in keys:
                 path = self._disk_files.pop(k, None)
@@ -300,6 +452,9 @@ class DiskFrameCache:
         to_del = []
         with self._lock:
             self._source_frames.clear()
+            self._pending_writes.clear()
+            self._pending_bytes = 0
+            self._write_queue.clear()
             to_del = list(self._disk_files.values())
             self._disk_files.clear()
             self._disk_bytes.clear()
@@ -334,26 +489,33 @@ class DiskFrameCache:
 
     def get_stats(self) -> Tuple[float, float, float]:
         with self._lock:
-            used_mb = self._used_disk_bytes / (1024.0 * 1024.0)
+            pending_bytes = sum(arr.nbytes for arr in self._pending_writes.values() if isinstance(arr, np.ndarray))
+            total_bytes = self._used_disk_bytes + pending_bytes
+            used_mb = total_bytes / (1024.0 * 1024.0)
             max_mb = self._max_disk_bytes / (1024.0 * 1024.0)
-            pct = (self._used_disk_bytes / self._max_disk_bytes) * 100.0 if self._max_disk_bytes > 0 else 0.0
+            pct = (total_bytes / self._max_disk_bytes) * 100.0 if self._max_disk_bytes > 0 else 0.0
             return used_mb, max_mb, pct
 
     def get_cached_frames(self, source_id: Optional[str] = None) -> Set[int]:
         with self._lock:
             if source_id:
                 return set(self._source_frames.get(source_id, set()))
-            return {k[1] for k in self._disk_files.keys()}
+            return {k[1] for k in self._disk_files.keys()} | {k[1] for k in self._pending_writes.keys()}
 
     def get_source_cached_count(self, source_id: str) -> int:
         with self._lock:
             return len(self._source_frames.get(source_id, ()))
 
     def cleanup(self) -> None:
-        with self._lock:
+        with self._write_cond:
             if self._cleaned_up:
                 return
             self._cleaned_up = True
+            self._stop_writer = True
+            self._pending_writes.clear()
+            self._pending_bytes = 0
+            self._write_queue.clear()
+            self._write_cond.notify_all()
             files = list(self._disk_files.values())
             self._disk_files.clear()
             self._disk_bytes.clear()
@@ -1079,11 +1241,7 @@ class RingBufferCache(QObject):
             self._evict_if_needed(self._current_playhead)
 
         if not is_proxy and write_to_disk and self._disk_cache_enabled and self._disk_cache:
-            threading.Thread(
-                target=self._disk_cache.put,
-                args=(source_id, frame, image_data),
-                daemon=True,
-            ).start()
+            self._disk_cache.put_async(source_id, frame, image_data)
 
         self._emit_status()
 
@@ -1449,7 +1607,7 @@ class RingBufferCache(QObject):
         return window_start, window_end
 
     def get_memory_stats(self) -> Tuple[float, float, float]:
-        """Return (used_mb, max_mb, percent_used) including native Rust cache RAM."""
+        """Return (used_mb, max_mb, percent_used) including native Rust cache RAM and pending spill."""
         with self._lock:
             total_used_bytes = self._used_bytes
             max_bytes = self._max_memory_bytes
@@ -1458,17 +1616,39 @@ class RingBufferCache(QObject):
                 total_used_bytes += self._rust_engine.get_used_ram_bytes()
             except Exception:
                 pass
+        if self._disk_cache is not None:
+            try:
+                total_used_bytes += self._disk_cache.get_pending_bytes()
+            except Exception:
+                pass
         used_mb = total_used_bytes / (1024.0 * 1024.0)
         max_mb = max_bytes / (1024.0 * 1024.0)
         pct = (total_used_bytes / max_bytes) * 100.0 if max_bytes > 0 else 0.0
         return used_mb, max_mb, pct
+
+    def _get_external_ram_bytes_locked(self) -> Tuple[int, int]:
+        """Return (rust_ram_bytes, pending_disk_bytes)."""
+        rust_bytes = 0
+        pending_bytes = 0
+        if self._is_rust_enabled():
+            try:
+                rust_bytes = int(self._rust_engine.get_used_ram_bytes())
+            except Exception:
+                rust_bytes = 0
+        if self._disk_cache is not None:
+            try:
+                pending_bytes = int(self._disk_cache.get_pending_bytes())
+            except Exception:
+                pending_bytes = 0
+        return rust_bytes, pending_bytes
 
     # --------------------------------------------------------------------------
     # Internal Eviction
     # --------------------------------------------------------------------------
     def _evict_if_needed(self, playhead: int) -> None:
         """Must be called while self._lock is acquired."""
-        if self._used_bytes <= self._max_memory_bytes:
+        rust_bytes, pending_bytes = self._get_external_ram_bytes_locked()
+        if (self._used_bytes + rust_bytes + pending_bytes) <= self._max_memory_bytes:
             return
 
         def _get_frame_num(key: Any) -> int:
@@ -1481,14 +1661,24 @@ class RingBufferCache(QObject):
                 return key[0] == self._active_source_id
             return True
 
-        # Evict strictly when RAM budget is exceeded, using true LRU (least recently accessed first).
-        candidates = sorted(
-            self._frames.keys(),
-            key=lambda k: self._frame_access_times.get(k, 0.0),
-        )
+        # Distance-aware + playhead-window-protected eviction:
+        # 1. Frames outside [playhead - lookbehind, playhead + lookahead] (or non-active source) evict first
+        # 2. Furthest from playhead evicts before closer frames
+        # 3. Oldest access time breaks ties
+        win_lo = playhead - self._lookbehind
+        win_hi = playhead + self._lookahead
+
+        def _evict_priority(key: Any) -> Tuple[int, int, float]:
+            f_num = _get_frame_num(key)
+            in_win = 1 if (_is_active_source(key) and win_lo <= f_num <= win_hi) else 0
+            dist = abs(f_num - playhead)
+            atime = self._frame_access_times.get(key, 0.0)
+            return (in_win, -dist, atime)
+
+        candidates = sorted(self._frames.keys(), key=_evict_priority)
 
         for k in candidates:
-            if self._used_bytes <= self._max_memory_bytes:
+            if (self._used_bytes + rust_bytes + pending_bytes) <= self._max_memory_bytes:
                 break
             # Never evict pinned frames (e.g. actively rendered frame or working set)
             if k in self._pinned_keys:
@@ -1499,17 +1689,18 @@ class RingBufferCache(QObject):
             if frame_num == playhead and _is_active_source(k) and len(self._frames) > 1:
                 continue
 
-            # Spill to temp drive disk cache if enabled (never spill downsampled proxies)
+            # Spill to temp drive disk cache asynchronously if enabled (never spill downsampled proxies)
             is_proxy = k in self._proxy_keys
+            spilled_async = False
             if not is_proxy and self._disk_cache_enabled and self._disk_cache is not None and isinstance(k, tuple):
                 sid = k[0]
                 frm = k[1]
                 frame_data = self._frames.get(k)
                 if frame_data is not None and not self._disk_cache.has(sid, frm):
                     try:
-                        self._disk_cache.put(sid, frm, frame_data)
+                        spilled_async = self._disk_cache.put_async(sid, frm, frame_data)
                     except Exception:
-                        pass
+                        spilled_async = False
 
             b = self._frame_bytes.pop(k, 0)
             frame_data = self._frames.pop(k, None)
@@ -1517,8 +1708,16 @@ class RingBufferCache(QObject):
             self._frame_access_times.pop(k, None)
             self._proxy_keys.discard(k)
             self._used_bytes -= b
-            if isinstance(frame_data, np.ndarray):
+            if not spilled_async and isinstance(frame_data, np.ndarray):
                 FrameBufferPool.instance().release(frame_data)
+
+        # Keep Rust engine RAM limit within remaining unified budget headroom
+        if self._is_rust_enabled():
+            try:
+                rem_bytes = max(64 * 1024 * 1024, self._max_memory_bytes - self._used_bytes - pending_bytes)
+                self._rust_engine.set_ram_limit_mb(int(rem_bytes // (1024 * 1024)))
+            except Exception:
+                pass
 
     def _emit_status(self, force: bool = False) -> None:
         now = time.monotonic()

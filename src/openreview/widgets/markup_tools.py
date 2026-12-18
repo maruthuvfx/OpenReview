@@ -515,6 +515,15 @@ class MarkupToolPalette(QFrame):
             self.btn_pen.setChecked(True)
             self._select_tool(ShapeType.PEN)
 
+    def toggle_text(self) -> None:
+        """Triggered by shortcut 'T'."""
+        if self._current_tool == ShapeType.TEXT:
+            self.btn_select.setChecked(True)
+            self._select_tool(None)
+        else:
+            self.btn_text.setChecked(True)
+            self._select_tool(ShapeType.TEXT)
+
     # --------------------------------------------------------------------------
     # Dynamic Auto-Centering & Dragging
     # --------------------------------------------------------------------------

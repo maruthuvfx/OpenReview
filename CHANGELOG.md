@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.0] - 2026-12-18
+
+### Added
+- **EXR `displayWindow` Clipping & Overscan BBox Warning (`image_io.py`, `metadata.py`, `viewport.py`)**: Added `conform_exr_to_display_window()` and `has_exr_bbox_overflow()` to automatically clip overscan `dataWindow` bounds to `displayWindow`, pad underscan regions cleanly, and surface a persistent on-viewport warning badge (`set_bbox_warning`) when EXR bounding boxes exceed format bounds.
+- **Continuous RAM + SSD Preloading & Non-Cached Region Playback (`cache.py`, `reader.py`, `session_graph.py`)**: Enhanced `PLAY_AHEAD` to continuously preload full active scopes into RAM and `.orvf` SSD disk cache, preload all layers in multi-source stacks/layouts, promote SSD frames back to RAM without re-decoding, and update the viewer reliably during uncached realtime timeline region playback.
+- **Distance-Aware Cache Eviction & Unified RAM Accounting**: Added distance-aware eviction protecting the active playhead window and unified RAM budget accounting across Rust RAM and pending disk writes.
+- **Strict Remote Dailies Sync (`sync_engine.py`, `main_window.py`)**: Added `FULL_STATE` late-joiner synchronization, `FRAME_STROKES` per-frame annotation sync, presenter-to-follower playback/scrub/color/media mirroring, and strict follower transport lock.
+- **`T` Text Annotation Shortcut & `Ctrl+Drag` Viewport Scrubbing (`shortcuts.py`, `markup_tools.py`, `viewport.py`)**: Registered `T` (`annot.toggle_text`) to toggle the Text annotation tool directly without forcing palette visibility; updated viewport scrubbing to require `Ctrl+Click+Drag` so plain single-clicks toggle play/pause cleanly.
+- **Refreshed Overview Portal & Screenshots (`docs/html/index.html`, `README.md`)**: Updated overview pages to `v2.3.0` with EXR BBox warning, Remote Dailies Sync, and refreshed workspace screenshots.
+
+### Fixed
+- **Annotation Pen Brush Leakage**: Fixed pen stroke rendering accidentally retaining a fill brush after rendering a text stroke.
+- **Proxy Aspect & Pixel Aspect Ratio Persistence**: Preserved established native aspect ratios when proxies omit `logical_size`, and persisted per-source manual pixel aspect ratio overrides.
+- **Non-Blocking Drag-and-Drop Probing**: Viewport media drops now probe asynchronously without stalling the GUI thread.
+
+---
+
 ## [2.2.0] - 2026-12-09
 
 ### Added

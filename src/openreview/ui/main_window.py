@@ -153,6 +153,7 @@ class MainWindow(QMainWindow):
 
     _update_check_finished = Signal(object)
     _update_stage_finished = Signal(bool, str, bool, str)
+    _drop_probe_completed = Signal(list, str, list)  # (probed_items, target, source_ids)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -224,6 +225,7 @@ class MainWindow(QMainWindow):
         self.async_source_loader = AsyncSourceLoader(self)
         self.async_source_loader.source_discovered.connect(self._on_async_source_discovered)
         self.async_source_loader.progress_message.connect(lambda msg: self.statusBar().showMessage(msg, 3000))
+        self._drop_probe_completed.connect(self._finish_viewport_drop_target)
         self.reader_engine.background_progress.connect(self._on_background_caching_progress)
         self.cache.disk_usage_changed.connect(
             lambda _u, _m: self._on_memory_changed(self.cache.get_memory_stats()[0], self.cache.get_memory_stats()[1])
@@ -934,7 +936,7 @@ class MainWindow(QMainWindow):
             ("PAL 16:9 (1.46)", 1.457),
             ("Anamorphic 2:1 (2.0)", 2.0),
         ]:
-            par_sub.addAction(label).triggered.connect(lambda checked=False, p=val: self.viewport.set_pixel_aspect_ratio(p))
+            par_sub.addAction(label).triggered.connect(lambda checked=False, p=val: self._on_manual_pixel_aspect_changed(p))
 
         img_menu.addSeparator()
         filter_sub = img_menu.addMenu("Texture Filtering")
@@ -1686,6 +1688,7 @@ class MainWindow(QMainWindow):
 
         # Annotations
         sm.bind_callback("annot.toggle_pen", self.markup_palette.toggle_draw)
+        sm.bind_callback("annot.toggle_text", self.markup_palette.toggle_text)
         sm.bind_callback("annot.undo", self._on_global_undo)
         sm.bind_callback("annot.redo", self._on_global_redo)
         sm.bind_callback("annot.clear_frame", self._on_clear_annotations)
@@ -1758,8 +1761,11 @@ class MainWindow(QMainWindow):
             if hasattr(self, "multitrack_timeline"):
                 self.multitrack_timeline.canvas.update()
             if hasattr(self, "spreadsheet_cut_list"):
-                self.spreadsheet_cut_list.populate_from_sequence(self._active_sequence)
-            self._render_active_composite_frame()
+                seq = getattr(self, "current_sequence", getattr(self, "_active_sequence", None))
+                if seq is not None:
+                    self.spreadsheet_cut_list.populate_from_sequence(seq)
+            if hasattr(self, "clock"):
+                self._on_frame_changed(self.clock.current_frame)
             self.viewport.update()
         else:
             # Fallback to annotation store undo if on a review frame with drawings
@@ -1775,8 +1781,11 @@ class MainWindow(QMainWindow):
             if hasattr(self, "multitrack_timeline"):
                 self.multitrack_timeline.canvas.update()
             if hasattr(self, "spreadsheet_cut_list"):
-                self.spreadsheet_cut_list.populate_from_sequence(self._active_sequence)
-            self._render_active_composite_frame()
+                seq = getattr(self, "current_sequence", getattr(self, "_active_sequence", None))
+                if seq is not None:
+                    self.spreadsheet_cut_list.populate_from_sequence(seq)
+            if hasattr(self, "clock"):
+                self._on_frame_changed(self.clock.current_frame)
             self.viewport.update()
         else:
             # Fallback to annotation store redo
@@ -1933,6 +1942,8 @@ class MainWindow(QMainWindow):
 
         # Reader -> Cache -> UI
         self.reader_engine.frame_ready.connect(self._on_frame_ready)
+        if hasattr(self.viewport, "pixel_aspect_changed"):
+            self.viewport.pixel_aspect_changed.connect(self._record_manual_pixel_aspect)
         self.cache.cache_changed.connect(self._schedule_cache_ui_update)
         self.cache.memory_usage_changed.connect(self._on_memory_changed)
         self.timeline.cache_mode_cycle_requested.connect(self._on_cycle_cache_mode)
@@ -2038,12 +2049,30 @@ class MainWindow(QMainWindow):
 
         # Dailies Sync Engine Signals
         self.sync_engine.status_changed.connect(self._on_sync_status_changed)
+        if hasattr(self.sync_engine, "mode_changed"):
+            self.sync_engine.mode_changed.connect(self._on_sync_mode_changed)
         self.sync_engine.remote_playback_received.connect(self._on_remote_playback)
         self.sync_engine.remote_media_received.connect(self._on_remote_media)
         self.sync_engine.remote_color_received.connect(self._on_remote_color)
         self.sync_engine.remote_stroke_received.connect(self._on_remote_stroke)
+        if hasattr(self.sync_engine, "remote_frame_strokes_received"):
+            self.sync_engine.remote_frame_strokes_received.connect(self._on_remote_frame_strokes)
         self.sync_engine.remote_annotations_cleared.connect(self._on_remote_clear_annotations)
         self.sync_engine.remote_note_received.connect(self._on_remote_note)
+        if hasattr(self.sync_engine, "remote_full_state_received"):
+            self.sync_engine.remote_full_state_received.connect(self._on_remote_full_state)
+        if hasattr(self.sync_engine, "remote_viewport_received"):
+            self.sync_engine.remote_viewport_received.connect(self._on_remote_viewport)
+        if hasattr(self.sync_engine, "remote_frame_image_received"):
+            self.sync_engine.remote_frame_image_received.connect(self._on_remote_frame_image)
+        if hasattr(self.sync_engine, "remote_frame_requested"):
+            self.sync_engine.remote_frame_requested.connect(self._on_remote_frame_requested)
+        if hasattr(self.sync_engine, "state_sync_requested"):
+            self.sync_engine.state_sync_requested.connect(self._on_sync_state_requested)
+        if hasattr(self.viewport, "view_transform_changed"):
+            self.viewport.view_transform_changed.connect(self._broadcast_current_viewport)
+        self.viewport.wipe_position_changed.connect(lambda _p: self._broadcast_current_viewport())
+        self.viewport.wipe_angle_changed.connect(lambda _a: self._broadcast_current_viewport())
 
         # OpenColorIO Configuration Updates & GPU 3D LUT Fast Path
         self.ocio_manager.config_changed.connect(self._on_ocio_config_changed)
@@ -2100,14 +2129,34 @@ class MainWindow(QMainWindow):
             else:
                 self.cache.put_frame(timeline_frame, data, is_proxy=is_proxy, force=(not is_proxy))
 
-        if self.clock.current_frame != timeline_frame:
-            return
+        cur_f = self.clock.current_frame
+        if cur_f != timeline_frame:
+            if not getattr(self.clock, "is_playing", False):
+                return
+            displayed_f = getattr(self.viewport, "current_frame", None)
+            if displayed_f is not None and displayed_f == cur_f:
+                return
+            shuttle_speed = getattr(self.clock, "shuttle_speed", 1.0)
+            if displayed_f is not None:
+                if shuttle_speed >= 0:
+                    if timeline_frame <= displayed_f and cur_f >= displayed_f:
+                        return
+                    if timeline_frame > cur_f and cur_f >= displayed_f:
+                        return
+                else:
+                    if timeline_frame >= displayed_f and cur_f <= displayed_f:
+                        return
+                    if timeline_frame < cur_f and cur_f <= displayed_f:
+                        return
 
-        # Resolve true native dimensions of the decoded source
+        # Resolve true native dimensions of the decoded source (never use proxy shape as native dims)
         source_obj = self.session_graph.sources.get(source_id) if (source_id and hasattr(self, "session_graph")) else None
         native_w = source_obj.width if (source_obj and source_obj.width > 0) else 0
         native_h = source_obj.height if (source_obj and source_obj.height > 0) else 0
-        if native_w == 0 or native_h == 0:
+        if (native_w == 0 or native_h == 0) and hasattr(self, "reader") and self.reader is not None:
+            native_w = getattr(self.reader, "width", 0) or 0
+            native_h = getattr(self.reader, "height", 0) or 0
+        if (native_w == 0 or native_h == 0) and not is_proxy:
             if hasattr(data, "shape") and len(data.shape) >= 2:
                 native_w = data.shape[1]
                 native_h = data.shape[0]
@@ -2146,6 +2195,22 @@ class MainWindow(QMainWindow):
                 bw = layer_b.width if layer_b.width > 0 else native_w
                 bh = layer_b.height if layer_b.height > 0 else native_h
                 self.viewport.set_reference_frame(data, logical_size=(bw, bh))
+        elif isinstance(viewable, LayoutView):
+            def _fetch_layout_tile(src: SourceItem) -> Optional[np.ndarray]:
+                sf = viewable.resolve_tile_frame(src, timeline_frame, self.session_graph.sources)
+                return self.cache.get_source_frame(src.id, sf)
+
+            comp_data = composite_layout_grid(
+                viewable,
+                self.session_graph.sources,
+                _fetch_layout_tile,
+            )
+            self.viewport.set_reference_frame(None)
+            if comp_data is not None:
+                self.viewport.set_primary_frame(timeline_frame, comp_data)
+                if hasattr(comp_data, "shape") and len(comp_data.shape) >= 2:
+                    self._update_resolution_status(f"{comp_data.shape[1]}x{comp_data.shape[0]} ({viewable.scale_pct}%)")
+                self._update_hud_scopes(comp_data)
         else:
             self._update_pinned_frame(source_id or None, timeline_frame)
             self.viewport.set_primary_frame(timeline_frame, data, logical_size=logical_size, is_proxy=is_proxy)
@@ -2157,7 +2222,8 @@ class MainWindow(QMainWindow):
 
     def _on_frame_changed(self, frame: int) -> None:
         self.cache.update_playhead(frame)
-        self.viewport.update_info_strip_data(current_frame=frame)
+        is_playing_now = bool(getattr(self.clock, "is_playing", False))
+        self.viewport.update_info_strip_data(repaint=not is_playing_now, current_frame=frame)
 
         if hasattr(self, "pkg_mgr") and self.pkg_mgr:
             self.pkg_mgr.dispatch_hook("on_frame_changed", frame)
@@ -2191,6 +2257,7 @@ class MainWindow(QMainWindow):
             data = None
             is_proxy = False
             if source:
+                self._sync_viewport_pixel_aspect(source)
                 self.cache.set_active_source(source.id)
                 src_proxy_scale = self.cache.get_source_proxy_scale(source.id) if hasattr(self.cache, "get_source_proxy_scale") else 1
                 if src_proxy_scale <= 1 and is_playing_now and hasattr(self.cache, "should_use_auto_proxy"):
@@ -2205,11 +2272,11 @@ class MainWindow(QMainWindow):
                     reader = self._get_reader_for_source(source)
                     if reader:
                         if is_fast_transport or is_playing_now:
-                            # Zero-block asynchronous decode: never block Qt GUI thread during playback or scrub
-                            if hasattr(self, "reader_engine") and self.reader_engine:
-                                self.reader_engine.request_immediate_frame(
-                                    source.id, src_frame, frame, reader=reader, downsample=use_proxy, callback=self._on_immediate_frame_ready
-                                )
+                            # Zero-block asynchronous decode: use fast adaptive proxy for large uncached plates during playback
+                            large_plate = (getattr(source, "width", 0) >= 2048 or getattr(source, "height", 0) >= 1536)
+                            self._request_uncached_playback_frames(
+                                source.id, src_frame, frame, reader=reader, use_proxy=(use_proxy or large_plate)
+                            )
                         elif sync_read_allowed:
                             data = self._normalize_frame_data(reader.read_frame(src_frame))
                             if data is not None:
@@ -2240,6 +2307,7 @@ class MainWindow(QMainWindow):
                 data_b = None
                 is_proxy_b = False
                 if layer_b:
+                    self._sync_viewport_pixel_aspect(layer_b)
                     self.cache.set_active_source(layer_b.id)
                     use_proxy_b = prefer_proxy or (
                         hasattr(self.cache, "get_source_proxy_scale") and self.cache.get_source_proxy_scale(layer_b.id) >= 2
@@ -2250,10 +2318,10 @@ class MainWindow(QMainWindow):
                         reader_b = self._get_reader_for_source(layer_b)
                         if reader_b:
                             if is_fast_transport or is_playing_now:
-                                if hasattr(self, "reader_engine") and self.reader_engine:
-                                    self.reader_engine.request_immediate_frame(
-                                        layer_b.id, frame, frame, reader=reader_b, downsample=use_proxy_b, callback=self._on_immediate_frame_ready
-                                    )
+                                large_plate = (getattr(layer_b, "width", 0) >= 2048 or getattr(layer_b, "height", 0) >= 1536)
+                                self._request_uncached_playback_frames(
+                                    layer_b.id, frame, frame, reader=reader_b, use_proxy=(use_proxy_b or large_plate)
+                                )
                             elif sync_read_allowed:
                                 data_b = self._normalize_frame_data(reader_b.read_frame(frame))
                                 if data_b is not None:
@@ -2284,6 +2352,7 @@ class MainWindow(QMainWindow):
                 data_b = None
                 is_proxy_a = False
                 if layer_a:
+                    self._sync_viewport_pixel_aspect(layer_a)
                     self.cache.set_active_source(layer_a.id)
                     use_proxy_a = prefer_proxy or (
                         hasattr(self.cache, "get_source_proxy_scale") and self.cache.get_source_proxy_scale(layer_a.id) >= 2
@@ -2294,10 +2363,10 @@ class MainWindow(QMainWindow):
                         reader_a = self._get_reader_for_source(layer_a)
                         if reader_a:
                             if is_fast_transport or is_playing_now:
-                                if hasattr(self, "reader_engine") and self.reader_engine:
-                                    self.reader_engine.request_immediate_frame(
-                                        layer_a.id, frame, frame, reader=reader_a, downsample=use_proxy_a, callback=self._on_immediate_frame_ready
-                                    )
+                                large_plate = (getattr(layer_a, "width", 0) >= 2048 or getattr(layer_a, "height", 0) >= 1536)
+                                self._request_uncached_playback_frames(
+                                    layer_a.id, frame, frame, reader=reader_a, use_proxy=(use_proxy_a or large_plate)
+                                )
                             elif sync_read_allowed:
                                 data_a = self._normalize_frame_data(reader_a.read_frame(frame))
                                 if data_a is not None:
@@ -2316,10 +2385,10 @@ class MainWindow(QMainWindow):
                         reader_b = self._get_reader_for_source(layer_b)
                         if reader_b:
                             if is_fast_transport or is_playing_now:
-                                if hasattr(self, "reader_engine") and self.reader_engine:
-                                    self.reader_engine.request_immediate_frame(
-                                        layer_b.id, frame, frame, reader=reader_b, downsample=use_proxy_b, callback=self._on_immediate_frame_ready
-                                    )
+                                large_plate = (getattr(layer_b, "width", 0) >= 2048 or getattr(layer_b, "height", 0) >= 1536)
+                                self._request_uncached_playback_frames(
+                                    layer_b.id, frame, frame, reader=reader_b, use_proxy=(use_proxy_b or large_plate)
+                                )
                             elif sync_read_allowed:
                                 data_b = self._normalize_frame_data(reader_b.read_frame(frame))
                                 if data_b is not None:
@@ -2378,10 +2447,10 @@ class MainWindow(QMainWindow):
                 if d is None:
                     r = self._get_reader_for_source(src)
                     if r:
-                        if is_fast_transport:
+                        if is_fast_transport or is_playing_now:
                             if hasattr(self, "reader_engine") and self.reader_engine:
                                 self.reader_engine.request_immediate_frame(
-                                    src.id, sf, frame, reader=r, callback=self._on_immediate_frame_ready
+                                    src.id, sf, frame, reader=r, downsample=prefer_proxy, callback=self._on_immediate_frame_ready
                                 )
                         elif sync_read_allowed:
                             d = self._normalize_frame_data(r.read_frame(sf))
@@ -2417,6 +2486,8 @@ class MainWindow(QMainWindow):
             self.viewport.set_contact_sheet_mode(False, None)
             # Standard single source or fallback
             cur_src_id = viewable.id if (viewable and hasattr(viewable, "id")) else None
+            if cur_src_id and hasattr(self, "session_graph"):
+                self._sync_viewport_pixel_aspect(self.session_graph.sources.get(cur_src_id))
             self.cache.set_active_source(cur_src_id)
             data = None
             is_proxy = False
@@ -2424,20 +2495,18 @@ class MainWindow(QMainWindow):
                 data = self.cache.get_source_frame(cur_src_id, frame, prefer_proxy=prefer_proxy)
                 is_proxy = self.cache.is_source_frame_proxy(cur_src_id, frame) if data is not None else False
                 if data is None and self.reader is not None:
-                    if is_fast_transport:
+                    if is_fast_transport or is_playing_now:
                         # Zero-block asynchronous decode on dedicated interactive pool
-                        if hasattr(self, "reader_engine") and self.reader_engine:
-                            self.reader_engine.request_immediate_frame(
-                                cur_src_id, frame, frame, reader=self.reader, downsample=True, callback=self._on_immediate_frame_ready
-                            )
+                        rw = getattr(self.reader, "width", 0) or 0
+                        rh = getattr(self.reader, "height", 0) or 0
+                        large_plate = (rw >= 2048 or rh >= 1536)
+                        self._request_uncached_playback_frames(
+                            cur_src_id, frame, frame, reader=self.reader, use_proxy=(prefer_proxy or large_plate)
+                        )
                     elif sync_read_allowed:
                         data = self._normalize_frame_data(self.reader.read_frame(frame))
                         if data is not None:
                             self.cache.put_source_frame(cur_src_id, frame, data, is_proxy=False, force=True)
-                    elif hasattr(self, "reader_engine") and self.reader_engine:
-                        self.reader_engine.request_immediate_frame(
-                            cur_src_id, frame, frame, reader=self.reader, downsample=False, callback=self._on_immediate_frame_ready
-                        )
             else:
                 data = self.cache.get_frame(frame)
                 is_proxy = self.cache.is_frame_proxy(frame) if data is not None else False
@@ -2466,7 +2535,7 @@ class MainWindow(QMainWindow):
                 source_obj = self.session_graph.sources.get(cur_src_id) if (cur_src_id and hasattr(self, "session_graph")) else None
                 native_w = source_obj.width if (source_obj and source_obj.width > 0) else (getattr(self.reader, "width", 0) if hasattr(self, "reader") and self.reader else 0)
                 native_h = source_obj.height if (source_obj and source_obj.height > 0) else (getattr(self.reader, "height", 0) if hasattr(self, "reader") and self.reader else 0)
-                if native_w == 0 or native_h == 0:
+                if (native_w == 0 or native_h == 0) and not is_proxy:
                     if hasattr(data, "shape") and len(data.shape) >= 2:
                         native_w = data.shape[1]
                         native_h = data.shape[0]
@@ -2533,20 +2602,26 @@ class MainWindow(QMainWindow):
         # Synchronize matte frame if loaded in xtra QC Utils AND actively used
         self._sync_matte_frame(frame, sync_read_allowed=sync_read_allowed)
 
-        # Broadcast playback if connected as presenter / host
-        if self.sync_engine.is_connected and (self.sync_engine.is_presenter or self.sync_engine.is_host):
-            if not getattr(self, "_suppress_sync_broadcast", False):
-                self.sync_engine.broadcast_playback(
-                    frame=frame,
-                    is_playing=self.clock.is_playing,
-                    fps=self.clock.fps,
-                    shuttle_speed=self.clock.shuttle_speed,
-                    in_frame=self.clock.in_frame,
-                    out_frame=self.clock.out_frame,
-                )
+        # Broadcast playback if connected as presenter
+        if self._can_broadcast_presenter():
+            self.sync_engine.broadcast_playback(
+                frame=frame,
+                is_playing=self.clock.is_playing,
+                fps=self.clock.fps,
+                shuttle_speed=self.clock.shuttle_speed,
+                in_frame=self.clock.in_frame,
+                out_frame=self.clock.out_frame,
+            )
 
-        # Trigger prefetching if caching is enabled
-        self._trigger_prefetch()
+        # Trigger prefetching if caching is enabled (throttled during active playback to sustain 24+ FPS)
+        if is_playing_now:
+            cnt = getattr(self, "_playback_prefetch_counter", 0) + 1
+            self._playback_prefetch_counter = cnt
+            if cnt % 12 == 0:
+                self._trigger_prefetch()
+        else:
+            self._trigger_prefetch()
+            self._update_active_exr_bbox_warning(viewable, frame)
 
         # Update source details HUD if visible (throttled during continuous playback)
         if hasattr(self, "hud_source_details") and hasattr(self, "source_details_widget") and self.hud_source_details.isVisible():
@@ -2636,6 +2711,9 @@ class MainWindow(QMainWindow):
 
     def _on_viewport_scrub(self, delta: int) -> None:
         """Handle viewport scrub drag: pause background prefetch and advance frame with full CPU priority."""
+        if self._is_strict_follower():
+            self.statusBar().showMessage("Following Presenter (disable Follow in Sync to scrub locally)", 2000)
+            return
         self._is_scrubbing = True
         if hasattr(self, "reader_engine") and self.reader_engine:
             self.reader_engine.pause_prefetch()
@@ -2652,6 +2730,9 @@ class MainWindow(QMainWindow):
 
     def _on_timeline_seek(self, frame: int) -> None:
         """Handle timeline seek click/drag: pause background prefetch and scrub audio/clock with full CPU priority."""
+        if self._is_strict_follower():
+            self.statusBar().showMessage("Following Presenter (disable Follow in Sync to seek locally)", 2000)
+            return
         self._is_scrubbing = True
         if hasattr(self, "reader_engine") and self.reader_engine:
             self.reader_engine.pause_prefetch()
@@ -2705,10 +2786,45 @@ class MainWindow(QMainWindow):
 
         self._trigger_prefetch()
 
+    def _request_uncached_playback_frames(
+        self,
+        source_id: str,
+        src_frame: int,
+        timeline_frame: int,
+        reader: Any,
+        use_proxy: bool = False,
+    ) -> None:
+        """
+        Dispatch immediate async decode for an uncached playhead frame and, during playback,
+        pre-queue the next few upcoming uncached frames in parallel for smooth playback.
+        """
+        if not hasattr(self, "reader_engine") or not self.reader_engine or reader is None:
+            return
+
+        self.reader_engine.request_immediate_frame(
+            source_id, src_frame, timeline_frame, reader=reader, downsample=use_proxy, callback=self._on_immediate_frame_ready
+        )
+
+        if getattr(self.clock, "is_playing", False):
+            direction = 1 if getattr(self.clock, "shuttle_speed", 1.0) >= 0 else -1
+            in_f = getattr(self.clock, "in_frame", timeline_frame)
+            out_f = getattr(self.clock, "out_frame", timeline_frame)
+            for offset in range(1, 4):
+                next_tf = timeline_frame + offset * direction
+                next_sf = src_frame + offset * direction
+                if next_tf < in_f or next_tf > out_f:
+                    continue
+                if source_id and hasattr(self.cache, "has_source_frame") and self.cache.has_source_frame(source_id, next_sf, allow_proxy=use_proxy):
+                    continue
+                self.reader_engine.request_immediate_frame(
+                    source_id, next_sf, next_tf, reader=reader, downsample=use_proxy, callback=self._on_immediate_frame_ready
+                )
+
     def _schedule_cache_ui_update(self) -> None:
-        """Coalesce rapid cache frame events to ~10 FPS so the main UI event loop is never flooded."""
+        """Coalesce rapid cache frame events (~2 Hz during playback, ~10 Hz when paused)."""
         if hasattr(self, "_cache_ui_timer") and not self._cache_ui_timer.isActive():
-            self._cache_ui_timer.start(100)
+            interval_ms = 500 if getattr(self.clock, "is_playing", False) else 100
+            self._cache_ui_timer.start(interval_ms)
 
     def _on_frame_ready(self, frame: int) -> None:
         if frame == self.clock.current_frame:
@@ -2716,6 +2832,9 @@ class MainWindow(QMainWindow):
 
     def _toggle_playback(self) -> None:
         """Toggle playback, ensuring timeline sequence playback range is synchronized if in timeline mode."""
+        if self._is_strict_follower():
+            self.statusBar().showMessage("Following Presenter (disable Follow in Sync to control playback locally)", 2000)
+            return
         in_timeline_mode = (
             (getattr(self, "workspace_mgr", None) and self.workspace_mgr.current_workspace == "timeline_mode")
             or (hasattr(self, "timeline_stack") and self.timeline_stack.currentWidget() == getattr(self, "multitrack_timeline", None))
@@ -2782,6 +2901,16 @@ class MainWindow(QMainWindow):
                         self.reader_engine.request_immediate_frame(
                             cur_src_id, current_f, current_f, reader=rdr, downsample=False, callback=self._on_immediate_frame_ready
                         )
+
+        if self._can_broadcast_presenter():
+            self.sync_engine.broadcast_playback(
+                frame=self.clock.current_frame,
+                is_playing=is_playing,
+                fps=self.clock.fps,
+                shuttle_speed=self.clock.shuttle_speed,
+                in_frame=self.clock.in_frame,
+                out_frame=self.clock.out_frame,
+            )
 
     def _on_cache_updated(self) -> None:
         viewable = self.session_graph.get_active_viewable() if hasattr(self, "session_graph") else None
@@ -2972,6 +3101,15 @@ class MainWindow(QMainWindow):
                     viewable.manual_out = out_f
         if self.cache.mode == CacheMode.REGION:
             self._trigger_prefetch()
+        if self._can_broadcast_presenter():
+            self.sync_engine.broadcast_playback(
+                frame=self.clock.current_frame,
+                is_playing=self.clock.is_playing,
+                fps=self.clock.fps,
+                shuttle_speed=self.clock.shuttle_speed,
+                in_frame=in_f,
+                out_frame=out_f,
+            )
 
     def _on_clear_cache(self) -> None:
         """Clear cached frames for the active source item or solo layer."""
@@ -3122,15 +3260,7 @@ class MainWindow(QMainWindow):
     def _on_exposure_changed(self, ev: float) -> None:
         self.viewport.exposure_ev = ev
         self.viewport.update()
-        if self.sync_engine.is_connected and (self.sync_engine.is_presenter or self.sync_engine.is_host):
-            if not getattr(self, "_suppress_sync_broadcast", False):
-                self.sync_engine.broadcast_color(
-                    exposure_ev=ev,
-                    gamma=self.top_bar.gamma,
-                    channel_mode=self.top_bar.channel_mode,
-                    input_space=self.viewport.input_space,
-                    view_transform=self.viewport.view_transform,
-                )
+        self._broadcast_current_color()
 
     def _on_gamma_changed(self, g: float) -> None:
         self.viewport.gamma = g
@@ -3138,15 +3268,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "color_sliders_overlay") and not getattr(self, "_syncing_color_overlay", False):
             self.color_sliders_overlay.set_gamma_quiet(g)
         self.viewport.update()
-        if self.sync_engine.is_connected and (self.sync_engine.is_presenter or self.sync_engine.is_host):
-            if not getattr(self, "_suppress_sync_broadcast", False):
-                self.sync_engine.broadcast_color(
-                    exposure_ev=self.top_bar.exposure_ev,
-                    gamma=g,
-                    channel_mode=self.top_bar.channel_mode,
-                    input_space=self.viewport.input_space,
-                    view_transform=self.viewport.view_transform,
-                )
+        self._broadcast_current_color()
 
     def _on_gain_changed(self, g: float) -> None:
         self.viewport.gain = g
@@ -3161,6 +3283,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "color_sliders_overlay") and not getattr(self, "_syncing_color_overlay", False):
             self.color_sliders_overlay.set_saturation_quiet(s)
         self.viewport.update()
+        self._broadcast_current_color()
 
     def _on_stack_cycle_forward(self) -> None:
         """Cycle to next layer in active StackView or next loaded source (Z)."""
@@ -3271,6 +3394,7 @@ class MainWindow(QMainWindow):
             if btn:
                 btn.setChecked(True)
         self.viewport.update()
+        self._broadcast_current_color()
 
     def _on_exr_matrix_mapping_changed(self, mapping: Any) -> None:
         """Handle custom channel-to-RGBA routing from Channel Matrix HUD."""
@@ -4575,6 +4699,253 @@ class MainWindow(QMainWindow):
         self.top_bar.update_ocio_spaces(spaces, views)
         self.statusBar().showMessage(f"Applied OCIO Config: {self.ocio_manager.config_name}", 4000)
 
+    def _is_strict_follower(self) -> bool:
+        """True when connected as a client following a remote Presenter."""
+        return bool(
+            hasattr(self, "sync_engine")
+            and self.sync_engine.is_connected
+            and not self.sync_engine.is_presenter
+            and self.sync_engine.is_following
+        )
+
+    def _can_broadcast_presenter(self) -> bool:
+        """True when connected as the active Presenter and not replaying a remote command."""
+        return bool(
+            hasattr(self, "sync_engine")
+            and self.sync_engine.is_connected
+            and self.sync_engine.is_presenter
+            and not getattr(self, "_suppress_sync_broadcast", False)
+        )
+
+    def _broadcast_current_color(self) -> None:
+        if not self._can_broadcast_presenter():
+            return
+        ocio_sp = getattr(self.ocio_manager, "input_space", None) if hasattr(self, "ocio_manager") else None
+        self.sync_engine.broadcast_color(
+            exposure_ev=self.top_bar.exposure_ev,
+            gamma=self.top_bar.gamma,
+            channel_mode=self.top_bar.channel_mode,
+            input_space=self.viewport.input_space,
+            view_transform=self.viewport.view_transform,
+            saturation=getattr(self.viewport, "saturation", 1.0),
+            ocio_colorspace=ocio_sp,
+        )
+
+    def _on_sync_mode_changed(self, mode: str) -> None:
+        if mode == "client":
+            self.sync_engine.set_following(True)
+            self._remote_frame_fallback_active = False
+
+    def _media_path_exists_locally(self, media_path: str) -> bool:
+        if not media_path:
+            return False
+        if os.path.exists(media_path):
+            return True
+        if ("#" in media_path or "%" in media_path) and os.path.isdir(os.path.dirname(media_path)):
+            return True
+        return False
+
+    def _broadcast_current_viewport(self) -> None:
+        if not self._can_broadcast_presenter():
+            return
+        import time
+        now = time.monotonic()
+        if now - getattr(self, "_last_viewport_sync_ts", 0.0) < 0.05:
+            return
+        self._last_viewport_sync_ts = now
+        self.sync_engine.broadcast_viewport(
+            pan_x=getattr(self.viewport, "_pan_x", 0.0),
+            pan_y=getattr(self.viewport, "_pan_y", 0.0),
+            zoom=getattr(self.viewport, "_zoom", 1.0),
+            flip_x=getattr(self.viewport, "flip_x", False),
+            flip_y=getattr(self.viewport, "flip_y", False),
+            rotation=getattr(self.viewport, "rotation", 0),
+            wipe_position=getattr(self.viewport.comparison_state, "wipe_position", None),
+            wipe_angle_deg=getattr(self.viewport.comparison_state, "wipe_angle_deg", None),
+        )
+
+    def _on_sync_state_requested(self, _target: str = "") -> None:
+        """Send full session snapshot (media, viewport, playback, color, annotations) when a peer joins."""
+        if not self._can_broadcast_presenter():
+            return
+        viewable = self.session_graph.get_active_viewable() if hasattr(self, "session_graph") else None
+        media_path = getattr(viewable, "path", None) or getattr(self, "_current_media_path", None) or ""
+        viewable_info = {}
+        if viewable is not None and hasattr(self, "session_graph"):
+            if isinstance(viewable, StackView):
+                src_paths = [
+                    self.session_graph.sources[sid].path
+                    for sid in viewable.source_ids
+                    if sid in self.session_graph.sources and self.session_graph.sources[sid].path
+                ]
+                viewable_info = {
+                    "type": "stack",
+                    "source_paths": src_paths,
+                    "compare_mode": getattr(viewable, "compare_mode", "over"),
+                    "stack_mix": getattr(viewable, "stack_mix", 1.0),
+                }
+                if not media_path and src_paths:
+                    media_path = src_paths[0]
+            elif isinstance(viewable, LayoutView):
+                src_paths = [
+                    self.session_graph.sources[sid].path
+                    for sid in viewable.source_ids
+                    if sid in self.session_graph.sources and self.session_graph.sources[sid].path
+                ]
+                viewable_info = {"type": "layout", "source_paths": src_paths}
+                if not media_path and src_paths:
+                    media_path = src_paths[0]
+        ocio_sp = getattr(self.ocio_manager, "input_space", None) if hasattr(self, "ocio_manager") else None
+        state = {
+            "media_path": media_path,
+            "viewable": viewable_info,
+            "playback": {
+                "frame": self.clock.current_frame,
+                "is_playing": self.clock.is_playing,
+                "fps": self.clock.fps,
+                "shuttle_speed": self.clock.shuttle_speed,
+                "in_frame": self.clock.in_frame,
+                "out_frame": self.clock.out_frame,
+            },
+            "color": {
+                "exposure_ev": self.top_bar.exposure_ev,
+                "gamma": self.top_bar.gamma,
+                "saturation": getattr(self.viewport, "saturation", 1.0),
+                "channel_mode": self.top_bar.channel_mode,
+                "input_space": self.viewport.input_space,
+                "view_transform": self.viewport.view_transform,
+                "ocio_colorspace": ocio_sp,
+            },
+            "viewport": {
+                "pan_x": getattr(self.viewport, "_pan_x", 0.0),
+                "pan_y": getattr(self.viewport, "_pan_y", 0.0),
+                "zoom": getattr(self.viewport, "_zoom", 1.0),
+                "flip_x": getattr(self.viewport, "flip_x", False),
+                "flip_y": getattr(self.viewport, "flip_y", False),
+                "rotation": getattr(self.viewport, "rotation", 0),
+                "wipe_position": getattr(self.viewport.comparison_state, "wipe_position", 0.5),
+                "wipe_angle_deg": getattr(self.viewport.comparison_state, "wipe_angle_deg", 0.0),
+            },
+            "annotations": self.annotation_store.to_dict() if hasattr(self, "annotation_store") else {},
+        }
+        self.sync_engine.broadcast_full_state(state)
+
+    def _on_remote_full_state(self, state: dict) -> None:
+        """Apply full presenter session snapshot upon joining or presenter change."""
+        if not self.sync_engine.is_following:
+            return
+        self._suppress_sync_broadcast = True
+        try:
+            media_path = state.get("media_path") or ""
+            loaded_ok = False
+            if media_path:
+                if media_path == getattr(self, "_current_media_path", None):
+                    loaded_ok = True
+                elif self._media_path_exists_locally(media_path):
+                    self._load_path(media_path)
+                    loaded_ok = True
+
+            self._remote_frame_fallback_active = bool(media_path and not loaded_ok)
+            if self._remote_frame_fallback_active and hasattr(self.sync_engine, "request_remote_frame"):
+                target_f = (state.get("playback") or {}).get("frame", self.clock.current_frame)
+                self.sync_engine.request_remote_frame(int(target_f))
+
+            ann_data = state.get("annotations")
+            if isinstance(ann_data, dict) and hasattr(self, "annotation_store"):
+                self.annotation_store.from_dict(ann_data)
+                self.viewport.update()
+                self.timeline.update()
+
+            col = state.get("color")
+            if isinstance(col, dict):
+                self._on_remote_color(col)
+
+            pb = state.get("playback")
+            if isinstance(pb, dict):
+                self._on_remote_playback(pb)
+
+            vp_state = state.get("viewport")
+            if isinstance(vp_state, dict):
+                self._on_remote_viewport(vp_state)
+        finally:
+            self._suppress_sync_broadcast = False
+
+    def _on_remote_viewport(self, payload: dict) -> None:
+        """Sync viewport pan, zoom, flip, rotation, and wipe from Presenter."""
+        if not self.sync_engine.is_following:
+            return
+        self._suppress_sync_broadcast = True
+        try:
+            if "flip_x" in payload:
+                self.viewport.set_flip_x(bool(payload["flip_x"]))
+            if "flip_y" in payload:
+                self.viewport.set_flip_y(bool(payload["flip_y"]))
+            if "rotation" in payload:
+                self.viewport.set_rotation(int(payload["rotation"]))
+            if "zoom" in payload:
+                self.viewport.set_zoom(float(payload["zoom"]))
+            if "pan_x" in payload and "pan_y" in payload:
+                self.viewport.set_pan(float(payload["pan_x"]), float(payload["pan_y"]))
+            if "wipe_position" in payload and payload["wipe_position"] is not None:
+                self.viewport.comparison_state.wipe_position = float(payload["wipe_position"])
+            if "wipe_angle_deg" in payload and payload["wipe_angle_deg"] is not None:
+                self.viewport.comparison_state.wipe_angle_deg = float(payload["wipe_angle_deg"])
+            self.viewport.update()
+        finally:
+            self._suppress_sync_broadcast = False
+
+    def _on_remote_frame_requested(self, frame: int) -> None:
+        """Stream a compressed JPEG frame snapshot to followers when local file paths differ."""
+        if not self._can_broadcast_presenter():
+            return
+        arr = getattr(self.viewport, "_image_a", None)
+        if arr is None or not hasattr(arr, "shape") or len(arr.shape) < 2:
+            return
+        try:
+            import base64
+            from PySide6.QtCore import QBuffer, QIODevice
+            from PySide6.QtGui import QImage
+            h, w = arr.shape[:2]
+            if arr.dtype != np.uint8:
+                u8 = np.clip(arr[..., :3] * 255.0, 0, 255).astype(np.uint8)
+            else:
+                u8 = np.ascontiguousarray(arr[..., :3])
+            qimg = QImage(u8.data, w, h, w * 3, QImage.Format.Format_RGB888)
+            if w > 1280:
+                qimg = qimg.scaledToWidth(1280)
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            qimg.save(buf, "JPEG", 82)
+            b64 = base64.b64encode(bytes(buf.data())).decode("ascii")
+            self.sync_engine.broadcast_frame_image(frame, b64, w, h)
+        except Exception:
+            pass
+
+    def _on_remote_frame_image(self, payload: dict) -> None:
+        """Display streamed frame snapshot when Presenter's media path is unavailable locally."""
+        if not self.sync_engine.is_following:
+            return
+        b64 = payload.get("image_b64")
+        if not b64:
+            return
+        try:
+            import base64
+            from PySide6.QtGui import QImage
+            raw = base64.b64decode(b64)
+            qimg = QImage.fromData(raw, "JPEG")
+            if qimg.isNull():
+                return
+            qimg = qimg.convertToFormat(QImage.Format.Format_RGBA8888)
+            w_img, h_img = qimg.width(), qimg.height()
+            ptr = qimg.constBits()
+            arr = np.frombuffer(ptr, dtype=np.uint8).reshape((h_img, w_img, 4)).copy()
+            frm = int(payload.get("frame", self.clock.current_frame))
+            orig_w = int(payload.get("width", w_img)) or w_img
+            orig_h = int(payload.get("height", h_img)) or h_img
+            self.viewport.set_primary_frame(frm, arr, logical_size=(orig_w, orig_h), is_proxy=(w_img != orig_w))
+        except Exception:
+            pass
+
     def _on_sync_status_changed(self, connected: bool, message: str) -> None:
         """Update status bar indicator when sync connection state changes."""
         if connected:
@@ -4597,6 +4968,7 @@ class MainWindow(QMainWindow):
             target_f = payload.get("frame")
             is_playing = payload.get("is_playing", False)
             fps = payload.get("fps")
+            shuttle = payload.get("shuttle_speed")
             in_f = payload.get("in_frame")
             out_f = payload.get("out_frame")
 
@@ -4604,8 +4976,13 @@ class MainWindow(QMainWindow):
                 self.clock.set_in_out(in_f, out_f)
             if fps is not None and abs(self.clock.fps - fps) > 0.01:
                 self.clock.set_fps(fps)
+            if shuttle is not None and abs(getattr(self.clock, "shuttle_speed", 1.0) - float(shuttle)) > 0.01:
+                if hasattr(self.clock, "set_shuttle_speed"):
+                    self.clock.set_shuttle_speed(float(shuttle))
             if target_f is not None and target_f != self.clock.current_frame:
                 self.clock.set_frame(target_f)
+                if getattr(self, "_remote_frame_fallback_active", False) and hasattr(self.sync_engine, "request_remote_frame"):
+                    self.sync_engine.request_remote_frame(int(target_f))
 
             if is_playing and not self.clock.is_playing:
                 self.clock.play()
@@ -4619,12 +4996,19 @@ class MainWindow(QMainWindow):
         if not self.sync_engine.is_following:
             return
 
-        p = Path(media_path)
-        if p.exists():
-            self._load_path(str(p))
-            self.statusBar().showMessage(f"Synced media with presenter: {p.name}", 4000)
+        if self._media_path_exists_locally(media_path):
+            self._remote_frame_fallback_active = False
+            self._suppress_sync_broadcast = True
+            try:
+                self._load_path(str(media_path))
+            finally:
+                self._suppress_sync_broadcast = False
+            self.statusBar().showMessage(f"Synced media with presenter: {Path(media_path).name}", 4000)
         else:
-            self.statusBar().showMessage(f"Presenter loaded: {p.name} (not found locally)", 4000)
+            self._remote_frame_fallback_active = True
+            if hasattr(self.sync_engine, "request_remote_frame"):
+                self.sync_engine.request_remote_frame(self.clock.current_frame)
+            self.statusBar().showMessage(f"Presenter loaded: {Path(media_path).name} (streaming viewport fallback)", 4000)
 
     def _on_remote_color(self, payload: dict) -> None:
         """Handle color grading synchronization from remote presenter."""
@@ -4637,10 +5021,17 @@ class MainWindow(QMainWindow):
                 self.top_bar.set_exposure(float(payload["exposure_ev"]))
             if "gamma" in payload:
                 self.top_bar.set_gamma(float(payload["gamma"]))
+            if "saturation" in payload and hasattr(self.top_bar, "set_saturation"):
+                self.top_bar.set_saturation(float(payload["saturation"]))
+            elif "saturation" in payload:
+                self._on_saturation_changed(float(payload["saturation"]))
             if "channel_mode" in payload:
                 self.top_bar.set_channel_mode(int(payload["channel_mode"]))
             if "input_space" in payload and "view_transform" in payload:
                 self.top_bar.set_color_spaces(int(payload["input_space"]), int(payload["view_transform"]))
+            if payload.get("ocio_colorspace") and hasattr(self, "ocio_manager"):
+                self.ocio_manager.input_space = str(payload["ocio_colorspace"])
+                self.viewport.update()
         finally:
             self._suppress_sync_broadcast = False
 
@@ -4654,6 +5045,21 @@ class MainWindow(QMainWindow):
             self.timeline.update()
         except Exception as e:
             print(f"[MainWindow] Error applying remote stroke: {e}")
+        finally:
+            self._suppress_sync_broadcast = False
+
+    def _on_remote_frame_strokes(self, frame: int, strokes_list: list) -> None:
+        """Replace all strokes on a frame from a remote peer (supports undo/redo/edits/deletions)."""
+        self._suppress_sync_broadcast = True
+        try:
+            self.annotation_store.clear_frame(frame)
+            for s_dict in strokes_list:
+                if isinstance(s_dict, dict):
+                    self.annotation_store.add_stroke(frame, Stroke.from_dict(s_dict))
+            self.viewport.update()
+            self.timeline.update()
+        except Exception as e:
+            print(f"[MainWindow] Error applying remote frame strokes: {e}")
         finally:
             self._suppress_sync_broadcast = False
 
@@ -4720,6 +5126,15 @@ class MainWindow(QMainWindow):
                 self.audio_engine.sync_to_frame(
                     self.clock.current_frame, self.clock.is_playing, speed
                 )
+        if self._can_broadcast_presenter():
+            self.sync_engine.broadcast_playback(
+                frame=self.clock.current_frame,
+                is_playing=self.clock.is_playing,
+                fps=self.clock.fps,
+                shuttle_speed=speed,
+                in_frame=self.clock.in_frame,
+                out_frame=self.clock.out_frame,
+            )
 
     def _on_annotations_changed(self, frame: int) -> None:
         self.viewport.update()
@@ -4727,7 +5142,9 @@ class MainWindow(QMainWindow):
         if self.sync_engine.is_connected and not getattr(self, "_suppress_sync_broadcast", False):
             if frame != -1:
                 strokes = self.annotation_store.get_strokes(frame)
-                if strokes:
+                if hasattr(self.sync_engine, "broadcast_frame_strokes"):
+                    self.sync_engine.broadcast_frame_strokes(frame, [s.to_dict() for s in strokes])
+                elif strokes:
                     self.sync_engine.broadcast_stroke(frame, strokes[-1].to_dict())
                 note = self.annotation_store.get_frame_note(frame)
                 if note:
@@ -4747,35 +5164,67 @@ class MainWindow(QMainWindow):
                 self._on_files_dropped(paths)
             return
 
-        # ----------------------------------------------------------------------
-        # Target: "bin" (Just add the media to source bin and do nothing)
-        # ----------------------------------------------------------------------
+        sids_copy = list(source_ids or [])
+        if paths:
+            if hasattr(self, "viewport") and self.viewport and hasattr(self.viewport, "show_toast"):
+                label = os.path.basename(paths[0]) or paths[0]
+                if len(paths) > 1:
+                    label = f"{label} (+{len(paths) - 1} more)"
+                self.viewport.show_toast(f"Loading {label}...")
+
+            from PySide6.QtCore import QRunnable, QThreadPool
+            from openreview.models.session_graph import build_source_item_from_path
+
+            paths_copy = list(paths)
+            signal_ref = self._drop_probe_completed
+
+            class _DropProbeTask(QRunnable):
+                def run(self_task) -> None:
+                    probed = []
+                    for p in paths_copy:
+                        if os.path.exists(p):
+                            try:
+                                item = build_source_item_from_path(p)
+                                if item is not None:
+                                    probed.append(item)
+                            except Exception:
+                                pass
+                    try:
+                        signal_ref.emit(probed, target, sids_copy)
+                    except RuntimeError:
+                        pass
+
+            QThreadPool.globalInstance().start(_DropProbeTask())
+            return
+
+        self._finish_viewport_drop_target([], target, sids_copy)
+
+    def _finish_viewport_drop_target(
+        self,
+        probed_items: list,
+        target: str,
+        source_ids: list[str],
+    ) -> None:
+        """Complete viewport drop on GUI thread after background probing, decoding first frame asynchronously."""
+        if not hasattr(self, "session_graph"):
+            return
+
+        if probed_items:
+            self.session_graph.add_sources_batch(probed_items)
+
         if target == "bin":
-            added_sources = []
-            if paths:
-                for p in paths:
-                    if os.path.exists(p):
-                        src = self.session_graph.add_source_from_path(p, auto_activate=False)
-                        if src:
-                            added_sources.append(src)
             if hasattr(self, "sources_dock"):
                 self.sources_dock.panel.refresh_tree()
-            if added_sources:
+            if probed_items:
                 self.statusBar().showMessage(
-                    f"Added {len(added_sources)} media item(s) to Sources bin", 3000
+                    f"Added {len(probed_items)} media item(s) to Sources bin", 3000
                 )
             return
 
-        # ----------------------------------------------------------------------
-        # Target: "stack" (Add Media to the stack)
-        # ----------------------------------------------------------------------
         sids_to_add: list[str] = list(source_ids or [])
-        if paths:
-            for p in paths:
-                if os.path.exists(p):
-                    src = self.session_graph.add_source_from_path(p, auto_activate=False)
-                    if src and src.id not in sids_to_add:
-                        sids_to_add.append(src.id)
+        for src in probed_items:
+            if src and src.id not in sids_to_add:
+                sids_to_add.append(src.id)
 
         if not sids_to_add:
             return
@@ -4785,49 +5234,50 @@ class MainWindow(QMainWindow):
         if isinstance(active_viewable, StackView):
             target_stack = active_viewable
 
-        if target_stack is not None:
-            # Append to active stack
-            count_added = 0
-            for sid in sids_to_add:
-                if sid not in target_stack.source_ids:
-                    target_stack.source_ids.append(sid)
-                    count_added += 1
+        self._async_drop_active = True
+        try:
+            if target_stack is not None:
+                count_added = 0
+                for sid in sids_to_add:
+                    if sid not in target_stack.source_ids:
+                        target_stack.source_ids.append(sid)
+                        count_added += 1
 
-            # If stack had only 1 item before, set index_b to 1 if we now have >= 2 items
-            if len(target_stack.source_ids) >= 2 and target_stack.index_b == target_stack.index_a:
-                target_stack.index_b = 1
+                if len(target_stack.source_ids) >= 2 and target_stack.index_b == target_stack.index_a:
+                    target_stack.index_b = 1
 
-            self.session_graph.graph_changed.emit()
-            if hasattr(self, "sources_dock"):
-                self.sources_dock.panel.refresh_tree()
-                self.sources_dock.panel._refresh_subpanels()
+                self.session_graph.graph_changed.emit()
+                if hasattr(self, "sources_dock"):
+                    self.sources_dock.panel.refresh_tree()
+                    self.sources_dock.panel._refresh_subpanels()
 
-            self._on_active_view_changed("stack", target_stack.id)
-            self.statusBar().showMessage(
-                f"Added {count_added} layer(s) to stack '{target_stack.name}'", 3000
-            )
-        else:
-            # Create a new stack named 'Default stack' or numbered sequentially
-            existing_stack_names = {s.name for s in self.session_graph.stacks.values()}
-            if "Default stack" not in existing_stack_names:
-                new_name = "Default stack"
+                self._on_active_view_changed("stack", target_stack.id)
+                self.statusBar().showMessage(
+                    f"Added {count_added} layer(s) to stack '{target_stack.name}'", 3000
+                )
             else:
-                n = 2
-                while f"Stack {n}" in existing_stack_names:
-                    n += 1
-                new_name = f"Stack {n}"
+                existing_stack_names = {s.name for s in self.session_graph.stacks.values()}
+                if "Default stack" not in existing_stack_names:
+                    new_name = "Default stack"
+                else:
+                    n = 2
+                    while f"Stack {n}" in existing_stack_names:
+                        n += 1
+                    new_name = f"Stack {n}"
 
-            stk = self.session_graph.create_stack(
-                name=new_name,
-                source_ids=sids_to_add,
-                compare_mode="switch",
-            )
-            if hasattr(self, "sources_dock"):
-                self.sources_dock.panel.refresh_tree()
-                self.sources_dock.panel._refresh_subpanels()
-            self.statusBar().showMessage(
-                f"Created '{stk.name}' with {len(sids_to_add)} layers", 3000
-            )
+                stk = self.session_graph.create_stack(
+                    name=new_name,
+                    source_ids=sids_to_add,
+                    compare_mode="switch",
+                )
+                if hasattr(self, "sources_dock"):
+                    self.sources_dock.panel.refresh_tree()
+                    self.sources_dock.panel._refresh_subpanels()
+                self.statusBar().showMessage(
+                    f"Created '{stk.name}' with {len(sids_to_add)} layers", 3000
+                )
+        finally:
+            self._async_drop_active = False
 
     def _on_file_dropped(self, path: str) -> None:
         self._on_files_dropped([path])
@@ -5002,9 +5452,8 @@ class MainWindow(QMainWindow):
             if hasattr(self, "sources_dock"):
                 self.sources_dock.panel.refresh_tree()
 
-        if self.sync_engine.is_connected and (self.sync_engine.is_presenter or self.sync_engine.is_host):
-            if not getattr(self, "_suppress_sync_broadcast", False):
-                self.sync_engine.broadcast_media(path)
+        if self._can_broadcast_presenter():
+            self.sync_engine.broadcast_media(path)
 
         from openreview.core.video_reader import is_video_file, VideoMediaReader
         from openreview.core.sequence_parser import detect_image_sequence, DiskSequenceReader
@@ -5439,11 +5888,124 @@ class MainWindow(QMainWindow):
             self.sources_dock.panel.chk_premultiplied.blockSignals(False)
         self.statusBar().showMessage(f"Alpha Compositing: {'Premultiplied (GL_ONE)' if checked else 'Straight (GL_SRC_ALPHA)'}", 3000)
 
+    def _update_active_exr_bbox_warning(self, viewable: Any, frame: int) -> None:
+        """Check active EXR frame for dataWindow > displayWindow overflow (cached per path)."""
+        if not hasattr(self, "viewport") or self.viewport is None:
+            return
+        file_path = None
+        if isinstance(viewable, SequenceView) and hasattr(self, "session_graph"):
+            src, sf = viewable.resolve_frame(frame, self.session_graph.sources)
+            if src:
+                file_path = self._get_source_frame_path(src, sf)
+        elif isinstance(viewable, StackView) and hasattr(self, "session_graph"):
+            la = viewable.get_layer_a(self.session_graph.sources)
+            if la:
+                file_path = self._get_source_frame_path(la, frame)
+        elif isinstance(viewable, SourceItem):
+            file_path = self._get_source_frame_path(viewable, frame)
+        else:
+            file_path = getattr(self, "_current_media_path", None)
+
+        if not file_path or not str(file_path).lower().endswith(".exr"):
+            self.viewport.set_bbox_warning(None)
+            return
+
+        cache_map = getattr(self, "_exr_bbox_warning_cache", None)
+        if cache_map is None:
+            cache_map = {}
+            self._exr_bbox_warning_cache = cache_map
+
+        if file_path in cache_map:
+            self.viewport.set_bbox_warning(cache_map[file_path])
+            return
+
+        msg = None
+        try:
+            from openreview.core.image_io import get_exr_windows, has_exr_bbox_overflow
+            wins = get_exr_windows(file_path)
+            if wins is not None and has_exr_bbox_overflow(wins[0], wins[1]):
+                dw, disp = wins
+                dw_w = dw[2] - dw[0] + 1
+                dw_h = dw[3] - dw[1] + 1
+                disp_w = disp[2] - disp[0] + 1
+                disp_h = disp[3] - disp[1] + 1
+                msg = f"BBox Warning: DataWindow ({dw_w}x{dw_h}) exceeds Format ({disp_w}x{disp_h}) — Clipped"
+        except Exception:
+            msg = None
+
+        if len(cache_map) > 2048:
+            cache_map.clear()
+        cache_map[file_path] = msg
+        self.viewport.set_bbox_warning(msg)
+
     def _on_toggle_texture_filtering(self) -> None:
         """Toggle texture filtering between Linear and Nearest (Shift+N)."""
         self.viewport.toggle_texture_filtering()
         mode_name = "Nearest (Pixelated)" if self.viewport.texture_filtering == "nearest" else "Linear (Smooth)"
         self.statusBar().showMessage(f"Texture Filtering: {mode_name}", 2500)
+
+    def _get_active_par_source(self) -> Optional[SourceItem]:
+        """Return the SourceItem currently driving the primary viewport display."""
+        if not hasattr(self, "session_graph"):
+            return None
+        viewable = self.session_graph.get_active_viewable()
+        if isinstance(viewable, SourceItem):
+            return viewable
+        if isinstance(viewable, SequenceView) and hasattr(self, "clock"):
+            src, _ = viewable.resolve_frame(self.clock.current_frame, self.session_graph.sources)
+            return src
+        if isinstance(viewable, StackView):
+            is_switch_b = (viewable.compare_mode == "switch" and viewable.current_layer_index == viewable.index_b)
+            if is_switch_b:
+                return viewable.get_layer_b(self.session_graph.sources)
+            return viewable.get_layer_a(self.session_graph.sources)
+        return None
+
+    def _sync_viewport_pixel_aspect(
+        self,
+        source_obj: Optional[SourceItem] = None,
+        fallback_par: Optional[float] = None,
+    ) -> None:
+        """
+        Adopt Pixel Aspect Ratio from the active Original Media source (or per-source manual override).
+        Only falls back to Preferences / default 1.0 when no source PAR is available.
+        """
+        target_par = None
+        if source_obj is not None:
+            manual_par = getattr(source_obj, "manual_pixel_aspect", None)
+            media_par = getattr(source_obj, "pixel_aspect", None)
+            if manual_par is not None and manual_par > 0:
+                target_par = float(manual_par)
+            elif media_par is not None and media_par > 0:
+                target_par = float(media_par)
+        elif getattr(self, "_manual_global_par", None) is not None:
+            target_par = float(self._manual_global_par)
+
+        if target_par is None:
+            if fallback_par is not None and fallback_par > 0:
+                target_par = float(fallback_par)
+            else:
+                try:
+                    pref_vp = getattr(getattr(self.pref_mgr, "prefs", None), "viewport", None)
+                    target_par = float(getattr(pref_vp, "pixel_aspect_ratio", 1.0) or 1.0)
+                except Exception:
+                    target_par = 1.0
+
+        self.viewport.set_pixel_aspect_ratio(target_par)
+
+    def _record_manual_pixel_aspect(self, par: float) -> None:
+        """Record a user-initiated Pixel Aspect Ratio override on the active source."""
+        val = max(0.1, float(par))
+        src = self._get_active_par_source()
+        if src is not None:
+            src.manual_pixel_aspect = val
+        else:
+            self._manual_global_par = val
+
+    def _on_manual_pixel_aspect_changed(self, par: float) -> None:
+        """Handle manual Pixel Aspect Ratio selection from the Image menu."""
+        self.viewport.set_pixel_aspect_ratio(par)
+        self._record_manual_pixel_aspect(par)
 
     def _on_cycle_matte_ratio(self) -> None:
         """Cycle through matte overlay modes (Ctrl+M)."""
@@ -5824,7 +6386,7 @@ class MainWindow(QMainWindow):
         self.viewport.set_flip_x(vp.flip_x)
         self.viewport.set_flip_y(vp.flip_y)
         self.viewport.set_rotation(vp.rotation)
-        self.viewport.set_pixel_aspect_ratio(vp.pixel_aspect_ratio)
+        self._sync_viewport_pixel_aspect(self._get_active_par_source(), fallback_par=vp.pixel_aspect_ratio)
         self.viewport.set_texture_filtering(vp.texture_filtering)
         self.viewport.set_downsample_ratio(vp.downsample_ratio)
         self.viewport.set_pan(vp.pan_x, vp.pan_y)
@@ -6103,6 +6665,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_suppress_colorspace_sync", False):
             return
 
+        self._broadcast_current_color()
         viewable = self.session_graph.get_active_viewable()
         if isinstance(viewable, SourceItem):
             viewable.input_space = in_idx
@@ -7080,6 +7643,7 @@ class MainWindow(QMainWindow):
         self._current_active_view_id = view_id
 
         if isinstance(viewable, SourceItem):
+            self._sync_viewport_pixel_aspect(viewable)
             self.cache.set_active_source(viewable.id)
             self._current_media_path = viewable.path
             self._current_media_type = viewable.media_type
@@ -7337,7 +7901,10 @@ class MainWindow(QMainWindow):
 
         self._on_frame_changed(self.clock.current_frame)
         self._on_cache_updated()
+        self._update_active_exr_bbox_warning(viewable, self.clock.current_frame)
         self.viewport.update()
+        if isinstance(viewable, SourceItem) and viewable.path and self._can_broadcast_presenter():
+            self.sync_engine.broadcast_media(viewable.path)
 
     def _on_sources_view_updated(self) -> None:
         if getattr(self, "_in_sources_view_updated", False):

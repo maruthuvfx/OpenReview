@@ -11,7 +11,7 @@
   <header class="docs-header">
     <a href="index.html" class="brand">
       <span>Open<span class="accent">Review</span></span>
-      <span class="brand-meta">v2.2.0 • By Maruthu Chakravarthi</span>
+      <span class="brand-meta">v2.3.0 • By Maruthu Chakravarthi</span>
     </a>
     <ul class="nav-links">
       <li><a href="index.html" class="active">Application &amp; Architecture</a></li>
@@ -67,7 +67,7 @@
       </div>
       <h1>OpenReview Application &amp; System Architecture Guide</h1>
       <p>
-        <strong>OpenReview v2.2.0</strong> (authored by <strong>Maruthu Chakravarthi</strong>) is a studio-grade visual effects (VFX) sequence playback, high-dynamic-range (HDR) color inspection, multi-track editorial conform, and collaborative dailies review workstation application. Designed with a high-contrast 3DEqualizer / Foundry Nuke / Autodesk RV aesthetic, OpenReview combines a <strong>Native Rust Acceleration Engine</strong> (<code>openreview_engine</code>) with an OpenGL 3.3+ Core Profile GLSL fragment shader pipeline, 3-tier RAM/LZ4-Disk/Proxy caching for 8K+ sequences, and OpenColorIO (OCIO) v2 color science.
+        <strong>OpenReview v2.3.0</strong> (authored by <strong>Maruthu Chakravarthi</strong>) is a studio-grade visual effects (VFX) sequence playback, high-dynamic-range (HDR) color inspection, multi-track editorial conform, and collaborative dailies review workstation application. Designed with a high-contrast 3DEqualizer / Foundry Nuke / Autodesk RV aesthetic, OpenReview combines a <strong>Native Rust Acceleration Engine</strong> (<code>openreview_engine</code>) with an OpenGL 3.3+ Core Profile GLSL fragment shader pipeline, 3-tier RAM/LZ4-Disk/Proxy caching for 8K+ sequences, and OpenColorIO (OCIO) v2 color science.
       </p>
 
       <figure class="doc-figure">
@@ -836,7 +836,7 @@ target_ms = max(0, int(round(rel_seconds * 1000.0)))</code></pre>
       <!-- ================================================================== -->
       <h2 id="whats-new-v2">8. v2.0–v2.2 Architecture &amp; Feature Highlights</h2>
       <p>
-        From the v2.0.0 Native Rust Engine transition through v2.1.0 Multi-Track Editorial Timeline Mode and v2.2.0 3-Tier 8K Proxy Caching &amp; Audio-Mastered Sync, OpenReview delivers complete studio-grade review and conform workflows.
+        From the v2.0.0 Native Rust Engine transition through v2.1.0 Multi-Track Editorial Timeline Mode and v2.3.0 3-Tier 8K Proxy Caching &amp; Audio-Mastered Sync, OpenReview delivers complete studio-grade review and conform workflows.
       </p>
 
       <div class="card-grid-2">
@@ -864,13 +864,21 @@ target_ms = max(0, int(round(rel_seconds * 1000.0)))</code></pre>
           <img src="assets/screenshots/dialog_batch_export.png" alt="Batch Media Export Queue">
           <figcaption><strong>Figure 8.6:</strong> <strong>Hardware-Accelerated Batch Export Queue</strong> — Multi-job delivery queue for ProRes, H.264/HEVC (NVENC/QSV/AMF), and image sequences.</figcaption>
         </figure>
+        <figure class="doc-figure" style="margin:0;">
+          <img src="assets/screenshots/viewport_exr_bbox_warning.png" alt="EXR DisplayWindow Clipping and Overscan BBox Warning">
+          <figcaption><strong>Figure 8.7:</strong> <strong>EXR DisplayWindow Clipping &amp; BBox Warning</strong> — Automatically clips overscan <code>dataWindow</code> to <code>displayWindow</code> and displays an on-viewport bounding-box overflow alert.</figcaption>
+        </figure>
+        <figure class="doc-figure" style="margin:0;">
+          <img src="assets/screenshots/hud_dailies_sync.png" alt="Strict Remote Dailies Sync HUD">
+          <figcaption><strong>Figure 8.8:</strong> <strong>Strict Remote Dailies Sync</strong> — Full-state late-joiner sync, presenter-to-follower playback/color/stroke mirroring, and strict follower transport lock.</figcaption>
+        </figure>
       </div>
 
     </main>
   </div>
 
   <footer class="docs-footer">
-    <strong>OpenReview v2.2.0</strong> &bull; Authored by <strong>Maruthu Chakravarthi</strong> &bull; Professional VFX Review &amp; Playback Workstation Documentation
+    <strong>OpenReview v2.3.0</strong> &bull; Authored by <strong>Maruthu Chakravarthi</strong> &bull; Professional VFX Review &amp; Playback Workstation Documentation
   </footer>
 
 </body>

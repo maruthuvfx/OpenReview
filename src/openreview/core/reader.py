@@ -28,6 +28,25 @@ def get_adaptive_downsample_factor(width: int, height: int) -> int:
     return 2
 
 
+def downsample_frame_preserve_aspect(arr: np.ndarray, factor: int) -> np.ndarray:
+    """
+    Downsample a 2D/3D frame array by `factor` while preserving the original
+    width:height aspect ratio even when dimensions are not divisible by `factor`.
+    """
+    if factor <= 1 or not isinstance(arr, np.ndarray) or arr.ndim < 2:
+        return arr
+    h, w = arr.shape[:2]
+    if h <= 1 or w <= 1:
+        return arr
+    if (h % factor == 0) and (w % factor == 0):
+        return np.ascontiguousarray(arr[::factor, ::factor])
+    out_h = max(1, int(round(h / float(factor))))
+    out_w = max(1, int(round((out_h * float(w)) / float(h))))
+    ys = np.linspace(0, h - 1, out_h, dtype=np.intp)
+    xs = np.linspace(0, w - 1, out_w, dtype=np.intp)
+    return np.ascontiguousarray(arr[ys[:, None], xs[None, :]])
+
+
 def read_adaptive_frame(
     reader: Any,
     frame_number: int,
@@ -55,14 +74,14 @@ def read_adaptive_frame(
 
     if isinstance(raw, np.ndarray) and raw.ndim >= 2:
         if factor > 1:
-            raw = np.ascontiguousarray(raw[::factor, ::factor])
+            raw = downsample_frame_preserve_aspect(raw, factor)
         return ensure_c_contiguous_rgba(raw)
     elif isinstance(raw, (tuple, list)):
         processed = []
         for elem in raw:
             if isinstance(elem, np.ndarray) and elem.ndim >= 2:
                 if factor > 1:
-                    elem = np.ascontiguousarray(elem[::factor, ::factor])
+                    elem = downsample_frame_preserve_aspect(elem, factor)
                 processed.append(ensure_c_contiguous_rgba(elem))
             else:
                 processed.append(elem)
@@ -309,7 +328,7 @@ class InteractiveDecodeTask(QRunnable):
                 if factor <= 1 and raw.ndim >= 2:
                     factor = get_adaptive_downsample_factor(raw.shape[1], raw.shape[0])
                 if factor > 1 and raw.ndim >= 2:
-                    raw = raw[::factor, ::factor]
+                    raw = downsample_frame_preserve_aspect(raw, factor)
 
             data = ensure_c_contiguous_rgba(raw)
             if self.token.is_cancelled():
@@ -371,6 +390,7 @@ class PrefetchTask(QRunnable):
         generation: int = 0,
         is_cancelled_fn=None,
         proxy_scale: int = 1,
+        promote_from_disk: bool = False,
     ):
         super().__init__()
         self.reader = reader
@@ -381,6 +401,7 @@ class PrefetchTask(QRunnable):
         self.generation = generation
         self.is_cancelled_fn = is_cancelled_fn
         self.proxy_scale = max(1, int(proxy_scale))
+        self.promote_from_disk = bool(promote_from_disk)
         self.signals = TaskSignals()
 
     def run(self) -> None:
@@ -392,6 +413,16 @@ class PrefetchTask(QRunnable):
             return
 
         try:
+            if self.promote_from_disk and self.cache is not None and self.source_id:
+                disk_arr = self.cache.get_source_frame(self.source_id, self.source_frame, allow_proxy=False)
+                if disk_arr is not None:
+                    if self.is_cancelled_fn and self.is_cancelled_fn():
+                        self._finish(False)
+                        return
+                    self.cache.put_source_frame(self.source_id, self.source_frame, disk_arr, is_proxy=False)
+                    self._finish(True)
+                    return
+
             raw = self.reader.read_frame(self.source_frame)
             if raw is not None:
                 if self.is_cancelled_fn and self.is_cancelled_fn():
@@ -400,7 +431,7 @@ class PrefetchTask(QRunnable):
 
                 is_proxy = self.proxy_scale >= 2
                 if is_proxy and isinstance(raw, np.ndarray) and raw.ndim >= 2:
-                    raw = np.ascontiguousarray(raw[::self.proxy_scale, ::self.proxy_scale])
+                    raw = downsample_frame_preserve_aspect(raw, self.proxy_scale)
 
                 data = ensure_c_contiguous_rgba(raw)
 
@@ -588,12 +619,13 @@ class ReaderEngine(QObject):
         self._prefetch_pool = QThreadPool(self)
         self.thread_pool = self._prefetch_pool  # Backward-compatibility alias
 
-        # 2. Interactive Pool: high-priority dedicated worker pool for active playhead seeks
+        # 2. Interactive Pool: high-priority dedicated worker pool for active playhead seeks & uncached playback
         self._interactive_pool = QThreadPool(self)
-        self._interactive_pool.setMaxThreadCount(2)
+        self._interactive_pool.setMaxThreadCount(max(2, min(4, (os.cpu_count() or 4) // 2)))
 
         self._sync_thread_count()
         self._pending_keys: set[tuple[str, int]] = set()  # (source_id, source_frame)
+        self._failed_keys: set[tuple[str, int]] = set()   # (source_id, source_frame) that failed decode
         self._bg_pending_keys: set[tuple[str, int]] = set()  # (source_id, source_frame) for background caching
         self._interactive_pending: set[tuple[str, int]] = set()
         self._generation = 0
@@ -632,11 +664,11 @@ class ReaderEngine(QObject):
             prefs = PreferencesManager.instance().prefs
             total_cores = os.cpu_count() or 4
             # Adaptive CPU reservation: reserve at least 2 cores for the UI & OpenGL rendering
-            default_threads = max(1, min(total_cores - 2, 4))
+            default_threads = max(2, min(total_cores - 2, 12))
             threads = getattr(prefs, "prefetch_worker_threads", default_threads)
-            self.thread_pool.setMaxThreadCount(max(1, min(int(threads), 4)))
+            self.thread_pool.setMaxThreadCount(max(2, min(int(threads), 12)))
         except Exception:
-            self.thread_pool.setMaxThreadCount(2)
+            self.thread_pool.setMaxThreadCount(4)
 
     def _on_preferences_changed(self, _prefs=None) -> None:
         self._sync_thread_count()
@@ -657,6 +689,14 @@ class ReaderEngine(QObject):
     def resume_prefetch(self) -> None:
         """Resume prefetching after scrubbing or dragging stops."""
         self._is_paused = False
+        if (
+            self._last_prefetch_params
+            and self.cache is not None
+            and getattr(self.cache, "mode", None) != CacheMode.OFF
+            and hasattr(self, "_prefetch_chain_timer")
+            and not self._prefetch_chain_timer.isActive()
+        ):
+            self._prefetch_chain_timer.start(10)
         self._schedule_next_background_cache_task()
 
     def cancel_pending(self) -> None:
@@ -665,6 +705,7 @@ class ReaderEngine(QObject):
         self._generation += 1
         self._active_token = CancellationToken(generation=self._generation)
         self._pending_keys.clear()
+        self._failed_keys.clear()
         self._bg_pending_keys.clear()
         self._interactive_pending.clear()
         if hasattr(self, "_prefetch_chain_timer"):
@@ -775,7 +816,7 @@ class ReaderEngine(QObject):
         if window_start > window_end:
             return  # Cache is OFF or empty target window
 
-        # Quick exit if all frames in the target window are already cached
+        # Quick exit for single-source mode if all frames in the target window are already cached
         enable_proxy_cfg = True
         try:
             from openreview.core.preferences import PreferencesManager
@@ -785,17 +826,40 @@ class ReaderEngine(QObject):
 
         active_sid = getattr(self.cache, "_active_source_id", None) or ""
         active_proxy_scale = self.cache.get_source_proxy_scale(active_sid) if hasattr(self.cache, "get_source_proxy_scale") else 1
-        if hasattr(self.cache, "get_cached_frames"):
+        if resolver_fn is None and self.cache.mode != CacheMode.PLAY_AHEAD and hasattr(self.cache, "get_cached_frames"):
             cached_set = self.cache.get_cached_frames(allow_proxy=(active_proxy_scale >= 2))
             if all(f in cached_set for f in range(window_start, window_end + 1)):
                 return
 
         cur_f = current_frame if current_frame is not None else start_frame
 
-        # Build prioritized timeline frame order (directional: forward first, then behind)
-        ahead_frames = list(range(cur_f, window_end + 1))
-        behind_frames = list(range(cur_f - 1, window_start - 1, -1))
+        # Build prioritized timeline frame order:
+        # 1. Immediate window [window_start, window_end] (forward from playhead, then behind)
+        # 2. In PLAY_AHEAD mode, continue preloading the rest of [start_frame, end_frame]
+        #    into RAM / SSD spill unless both RAM and SSD budgets are full.
+        ahead_frames = list(range(max(window_start, cur_f), window_end + 1))
+        behind_frames = list(range(min(window_end, cur_f - 1), window_start - 1, -1))
         ordered_timeline_frames = ahead_frames + behind_frames
+
+        if self.cache.mode == CacheMode.PLAY_AHEAD:
+            storage_full = False
+            try:
+                _, _, ram_pct = self.cache.get_memory_stats()
+                disk_enabled = getattr(self.cache, "_disk_cache_enabled", False)
+                if ram_pct >= 98.0:
+                    if not disk_enabled:
+                        storage_full = True
+                    elif hasattr(self.cache, "get_disk_memory_stats"):
+                        _, _, disk_pct = self.cache.get_disk_memory_stats()
+                        if disk_pct >= 98.0:
+                            storage_full = True
+            except Exception:
+                pass
+            if not storage_full:
+                rest_ahead = list(range(window_end + 1, end_frame + 1))
+                rest_behind = list(range(window_start - 1, start_frame - 1, -1))
+                ordered_timeline_frames.extend(rest_ahead)
+                ordered_timeline_frames.extend(rest_behind)
 
         rust_items: list[tuple[str, int, str]] = []
         queued_count = 0
@@ -833,14 +897,24 @@ class ReaderEngine(QObject):
 
                 # Check if already cached (strictly matching uniform proxy/full mode)
                 allow_proxy_hit = (src_proxy_scale >= 2)
+                promote_from_disk = False
                 if sid_str:
                     if self.cache.has_source_frame(sid_str, src_frame, allow_proxy=allow_proxy_hit):
-                        continue
+                        # If in immediate playhead window and only on SSD (not RAM), promote asynchronously to RAM
+                        if (
+                            not allow_proxy_hit
+                            and window_start <= tf <= window_end
+                            and hasattr(self.cache, "has_source_frame_ram")
+                            and not self.cache.has_source_frame_ram(sid_str, src_frame)
+                        ):
+                            promote_from_disk = True
+                        else:
+                            continue
                 else:
                     if self.cache.has_frame(src_frame, allow_proxy=allow_proxy_hit):
                         continue
 
-                if cache_key in self._pending_keys:
+                if cache_key in self._pending_keys or cache_key in self._failed_keys:
                     continue
 
                 # Native Rust fast prefetch path for VFX sequences (EXR, DPX, TIFF)
@@ -858,7 +932,8 @@ class ReaderEngine(QObject):
                     rust_enabled = True
 
                 if (
-                    rust_enabled
+                    not promote_from_disk
+                    and rust_enabled
                     and self._rust_engine is not None
                     and file_path
                     and any(file_path.lower().endswith(ext) for ext in (".exr", ".dpx", ".tif", ".tiff"))
@@ -889,6 +964,7 @@ class ReaderEngine(QObject):
                     generation=curr_gen,
                     is_cancelled_fn=lambda g=curr_gen, tok=token: g < self._generation or tok.is_cancelled(),
                     proxy_scale=src_proxy_scale,
+                    promote_from_disk=promote_from_disk,
                 )
                 task.signals.loaded.connect(self._on_frame_loaded)
                 self.thread_pool.start(task, priority=prio)
@@ -914,15 +990,18 @@ class ReaderEngine(QObject):
                 self._rust_notify_timer.stop()
             return
 
-        sid = getattr(self.cache, "_active_source_id", "") or ""
-        try:
-            cached_full = set(self._rust_engine.get_cached_frames(sid))
-            cached_proxy = set(self._rust_engine.get_cached_proxy_frames(sid))
-            all_cached = cached_full | cached_proxy
-        except Exception:
-            all_cached = set()
-
-        resolved = [k for k in self._pending_keys if k[0] == sid and k[1] in all_cached]
+        pending_sids = {k[0] for k in self._pending_keys}
+        resolved = []
+        for sid in pending_sids:
+            try:
+                cached_full = set(self._rust_engine.get_cached_frames(sid))
+                cached_proxy = set(self._rust_engine.get_cached_proxy_frames(sid))
+                all_cached = cached_full | cached_proxy
+            except Exception:
+                all_cached = set()
+            for k in self._pending_keys:
+                if k[0] == sid and k[1] in all_cached:
+                    resolved.append(k)
         if resolved:
             for k in resolved:
                 self._pending_keys.discard(k)
@@ -930,12 +1009,12 @@ class ReaderEngine(QObject):
             if hasattr(self.cache, "_emit_status"):
                 self.cache._emit_status(force=True)
 
-        if len(self._pending_keys) <= 4:
+        if len(self._pending_keys) <= 32:
             if hasattr(self, "_rust_notify_timer") and len(self._pending_keys) == 0:
                 self._rust_notify_timer.stop()
             if not self._is_paused:
                 if self._last_prefetch_params and hasattr(self, "_prefetch_chain_timer") and not self._prefetch_chain_timer.isActive():
-                    self._prefetch_chain_timer.start(20)
+                    self._prefetch_chain_timer.start(0)
                 elif len(self._pending_keys) == 0:
                     self._schedule_next_background_cache_task()
 
@@ -972,12 +1051,15 @@ class ReaderEngine(QObject):
                 self.cache.put_frame(timeline_frame, data)
 
         if success:
+            self._failed_keys.discard(key)
             self.frame_ready.emit(timeline_frame)
+        else:
+            self._failed_keys.add(key)
 
-        # Smooth cooperative chaining of next batch when worker queue has breathing room
-        if not self._is_paused and len(self._pending_keys) <= 2:
+        # Smooth cooperative chaining of next batch without draining the worker pool
+        if not self._is_paused and len(self._pending_keys) <= 32:
             if self._last_prefetch_params and hasattr(self, "_prefetch_chain_timer") and not self._prefetch_chain_timer.isActive():
-                self._prefetch_chain_timer.start(30)
+                self._prefetch_chain_timer.start(0)
             elif len(self._pending_keys) == 0:
                 self._schedule_next_background_cache_task()
 

@@ -10,8 +10,8 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "2.2.0",
-    [string]$TagName = "v2.2.0",
+    [string]$Version = "2.3.0",
+    [string]$TagName = "v2.3.0",
     [string]$RemoteName = "origin",
     [string]$RepoUrl = "https://github.com/maruthuvfx/OpenReview.git",
     [switch]$SkipPush

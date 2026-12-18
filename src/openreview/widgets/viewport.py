@@ -152,6 +152,8 @@ class ViewportCanvas(QOpenGLWidget):
     toggle_fullscreen_requested = Signal()
     draw_tool_changed = Signal(object)  # Optional[ShapeType]
     contact_sheet_tile_double_clicked = Signal(str)  # emits clicked layer name in contact sheet mode
+    pixel_aspect_changed = Signal(float)  # emitted when user manually selects pixel aspect ratio
+    view_transform_changed = Signal()     # emitted when pan/zoom/flip/rotation changes
 
     def __init__(
         self,
@@ -328,6 +330,7 @@ class ViewportCanvas(QOpenGLWidget):
 
         # HUD Toast Notification System
         self._toast_message: Optional[str] = None
+        self._bbox_warning_message: Optional[str] = None
         self._toast_timer: Optional[QTimer] = None
         self._is_playing: bool = False
 
@@ -815,6 +818,8 @@ class ViewportCanvas(QOpenGLWidget):
                     self._paint_info_strip(painter)
             if self._toast_message:
                 self._paint_hud_toast(painter)
+            if getattr(self, "_bbox_warning_message", None):
+                self._paint_bbox_warning(painter)
             if self._drag_overlay_active:
                 self._paint_drag_drop_overlay(painter)
         finally:
@@ -1576,6 +1581,10 @@ class ViewportCanvas(QOpenGLWidget):
             if logical_size is not None and logical_size[0] > 0 and logical_size[1] > 0:
                 new_w, new_h = int(logical_size[0]), int(logical_size[1])
                 self._has_logical_size = True
+            elif is_proxy and self._img_width > 0 and self._img_height > 0:
+                # Preserve previously established native dimensions/aspect when proxy arrives without logical_size
+                new_w, new_h = self._img_width, self._img_height
+                self._has_logical_size = True
             else:
                 self._has_logical_size = False
                 new_w = int(image_data.shape[1])
@@ -1595,7 +1604,10 @@ class ViewportCanvas(QOpenGLWidget):
                 self._texture_a = None
         self._pending_upload_a = True if image_data is not None else False
         if image_data is not None:
-            self.sample_at_screen_pos(float(self._current_mouse_pos.x()), float(self._current_mouse_pos.y()))
+            now_ts = time.monotonic()
+            if now_ts - getattr(self, "_last_hover_sample_ts", 0.0) >= 0.1:
+                self._last_hover_sample_ts = now_ts
+                self.sample_at_screen_pos(float(self._current_mouse_pos.x()), float(self._current_mouse_pos.y()))
             if self._color_samplers:
                 self._refresh_all_samplers()
         self.update()
@@ -1860,11 +1872,13 @@ class ViewportCanvas(QOpenGLWidget):
     def set_zoom(self, zoom: float) -> None:
         self._zoom = max(0.01, min(100.0, float(zoom)))
         self.zoom_changed.emit(self._zoom)
+        self.view_transform_changed.emit()
         self.update()
 
     def set_pan(self, x: float, y: float) -> None:
         self._pan_x = float(x)
         self._pan_y = float(y)
+        self.view_transform_changed.emit()
         self.update()
 
     def reset_transforms(self) -> None:
@@ -1886,27 +1900,38 @@ class ViewportCanvas(QOpenGLWidget):
     # --------------------------------------------------------------------------
     def set_flip_x(self, val: bool) -> None:
         self.flip_x = bool(val)
+        self.view_transform_changed.emit()
         self.update()
 
     def set_flip_y(self, val: bool) -> None:
         self.flip_y = bool(val)
+        self.view_transform_changed.emit()
         self.update()
 
     def toggle_flop_x(self) -> None:
         self.flip_x = not self.flip_x
+        self.view_transform_changed.emit()
         self.update()
 
     def toggle_flip_y(self) -> None:
         self.flip_y = not self.flip_y
+        self.view_transform_changed.emit()
         self.update()
 
     def set_rotation(self, degrees: int) -> None:
         self.rotation = int(degrees) % 360
+        self.view_transform_changed.emit()
         self.update()
 
     def set_pixel_aspect_ratio(self, par: float) -> None:
-        self.pixel_aspect_ratio = max(0.1, float(par))
-        self.update()
+        new_par = max(0.1, float(par))
+        if abs(self.pixel_aspect_ratio - new_par) > 1e-6:
+            self.pixel_aspect_ratio = new_par
+            self.update()
+
+    def _on_manual_pixel_aspect_selected(self, par: float) -> None:
+        self.set_pixel_aspect_ratio(par)
+        self.pixel_aspect_changed.emit(self.pixel_aspect_ratio)
 
     def set_downsample_ratio(self, ratio: float) -> None:
         self.downsample_ratio = max(0.1, min(1.0, float(ratio)))
@@ -2610,10 +2635,11 @@ class ViewportCanvas(QOpenGLWidget):
             event.accept()
             return
 
-        # Scrub Mode Navigation: Left click drag when scrub mode is active
+        # Scrub Mode Navigation: Ctrl + Left click drag when scrub mode is active
         if (
             self.scrub_mode_enabled
             and event.button() == Qt.MouseButton.LeftButton
+            and (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             and self._active_draw_tool is None
             and not (event.modifiers() & Qt.KeyboardModifier.AltModifier)
             and self.comparison_state.mode not in (ComparisonMode.WIPE, ComparisonMode.SPLIT, ComparisonMode.SPOTLIGHT)
@@ -2699,6 +2725,19 @@ class ViewportCanvas(QOpenGLWidget):
             event.accept()
             return
 
+        # Plain Left Click (without Ctrl/Alt/draw tool): track press for Play/Pause on release, do not scrub on drag
+        if (
+            self.scrub_mode_enabled
+            and event.button() == Qt.MouseButton.LeftButton
+            and self._active_draw_tool is None
+            and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
+            and self.comparison_state.mode not in (ComparisonMode.WIPE, ComparisonMode.SPLIT, ComparisonMode.SPOTLIGHT)
+        ):
+            self._left_press_pos = pos.toPoint()
+            self._left_click_pending = True
+            event.accept()
+            return
+
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
@@ -2741,11 +2780,21 @@ class ViewportCanvas(QOpenGLWidget):
             return
 
         # Handle Pan Drag
+        if getattr(self, "_left_click_pending", False) and event.button() == Qt.MouseButton.LeftButton:
+            self._left_click_pending = False
+            press_pos = getattr(self, "_left_press_pos", None)
+            self._left_press_pos = None
+            if press_pos is not None and (event.position().toPoint() - press_pos).manhattanLength() < 4:
+                self.play_pause_requested.emit()
+            event.accept()
+            return
+
         if self._is_panning:
             delta = pos.toPoint() - self._last_mouse_pos
             self._pan_x += delta.x()
             self._pan_y += delta.y()
             self._last_mouse_pos = pos.toPoint()
+            self.view_transform_changed.emit()
             self.update()
             event.accept()
             return
@@ -2890,6 +2939,15 @@ class ViewportCanvas(QOpenGLWidget):
                         self.play_pause_requested.emit()
             self._left_press_pos = None
             self._has_scrub_dragged = False
+            event.accept()
+            return
+
+        if getattr(self, "_left_click_pending", False) and event.button() == Qt.MouseButton.LeftButton:
+            self._left_click_pending = False
+            press_pos = getattr(self, "_left_press_pos", None)
+            self._left_press_pos = None
+            if press_pos is not None and (event.position().toPoint() - press_pos).manhattanLength() < 4:
+                self.play_pause_requested.emit()
             event.accept()
             return
 
@@ -3187,6 +3245,7 @@ class ViewportCanvas(QOpenGLWidget):
         color = QColor(*stroke.color)
         pen = QPen(color, stroke.width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
 
         screen_pts = [self._image_norm_to_screen(p[0], p[1]) for p in stroke.points]
 
@@ -3355,6 +3414,9 @@ class ViewportCanvas(QOpenGLWidget):
                 # User cleared all text -> remove the annotation stroke with undo support
                 self.annotation_store.remove_stroke(self.current_frame, editing_idx)
             self.update()
+            if self._active_draw_tool == ShapeType.TEXT:
+                self.set_draw_tool(None)
+                self.draw_tool_changed.emit(None)
             self.setFocus()
             return
 
@@ -3380,11 +3442,17 @@ class ViewportCanvas(QOpenGLWidget):
                 self.annotation_store.set_frame_note(self.current_frame, clean_text)
 
             self.update()
+        if self._active_draw_tool == ShapeType.TEXT:
+            self.set_draw_tool(None)
+            self.draw_tool_changed.emit(None)
         self.setFocus()
 
     def _on_text_editor_cancelled(self) -> None:
         """Called when user cancels in-canvas text editing."""
         self._editing_text_stroke_idx = None
+        if self._active_draw_tool == ShapeType.TEXT:
+            self.set_draw_tool(None)
+            self.draw_tool_changed.emit(None)
         self.setFocus()
 
     def set_draw_tool(self, tool: Optional[ShapeType]) -> None:
@@ -3665,9 +3733,9 @@ class ViewportCanvas(QOpenGLWidget):
         self.show_info_strip = not self.show_info_strip
         self.update()
 
-    def update_info_strip_data(self, **kwargs) -> None:
+    def update_info_strip_data(self, repaint: bool = True, **kwargs) -> None:
         self.info_strip_data.update(kwargs)
-        if self.show_info_strip:
+        if repaint and self.show_info_strip:
             self.update()
 
     # --------------------------------------------------------------------------
@@ -3778,6 +3846,37 @@ class ViewportCanvas(QOpenGLWidget):
     # --------------------------------------------------------------------------
     # In-Canvas HUD Toast System
     # --------------------------------------------------------------------------
+    def set_bbox_warning(self, message: Optional[str]) -> None:
+        """Show or clear a persistent bounding-box warning badge on the viewport."""
+        norm_msg = str(message) if message else None
+        if getattr(self, "_bbox_warning_message", None) != norm_msg:
+            self._bbox_warning_message = norm_msg
+            self.update()
+
+    def _paint_bbox_warning(self, painter: QPainter) -> None:
+        if not self._bbox_warning_message:
+            return
+        painter.save()
+        font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        text_w = fm.horizontalAdvance(self._bbox_warning_message)
+        pad_x = 12
+        box_w = min(self.width() - 28, text_w + pad_x * 2)
+        box_h = 26
+        x = 14
+        y = max(32, self.height() - box_h - 14)
+
+        bg_rect = QRectF(x, y, box_w, box_h)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(QColor(32, 22, 10, 225))
+        painter.setPen(QPen(QColor(245, 158, 11, 230), 1.2))
+        painter.drawRoundedRect(bg_rect, 5.0, 5.0)
+
+        painter.setPen(QColor(253, 224, 71))
+        painter.drawText(bg_rect.adjusted(pad_x, 0, -pad_x, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._bbox_warning_message)
+        painter.restore()
+
     def show_toast(self, message: str, duration_ms: int = 1800) -> None:
         """Display a temporary translucent notification banner on the viewport."""
         self._toast_message = str(message)
@@ -3952,7 +4051,7 @@ class ViewportCanvas(QOpenGLWidget):
             act.setCheckable(True)
             if abs(self.pixel_aspect_ratio - par_val) < 0.01:
                 act.setChecked(True)
-            act.triggered.connect(lambda checked=False, p=par_val: self.set_pixel_aspect_ratio(p))
+            act.triggered.connect(lambda checked=False, p=par_val: self._on_manual_pixel_aspect_selected(p))
 
         menu.addSeparator()
 
